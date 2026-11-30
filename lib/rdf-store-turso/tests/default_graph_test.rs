@@ -209,3 +209,42 @@ async fn removing_deleting_and_clearing_take_statements_away() {
     tx.commit().await.unwrap();
     assert!(store.read().await.unwrap().is_empty().await.unwrap());
 }
+
+#[tokio::test]
+async fn keeps_its_statements_beside_other_data_in_an_open_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared.db");
+    let path = path.to_str().unwrap();
+    // An application's own database, with data of its own.
+    let db = turso::Builder::new_local(path).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE app (note TEXT)", ())
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO app (note) VALUES ('kept')", ())
+        .await
+        .unwrap();
+
+    let statement = HeapQuad::new(
+        HeapTerm::iri("urn:s"),
+        HeapTerm::iri("urn:p"),
+        HeapTerm::string("o"),
+        None,
+    );
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    tx.insert(statement.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(store);
+
+    // The application's data is as it was.
+    let mut rows = conn.query("SELECT note FROM app", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "kept");
+    drop((rows, conn));
+
+    // And the store's statements are there for a later opening.
+    let mut store = TursoStore::open(path).await.unwrap();
+    let tx = store.read().await.unwrap();
+    assert!(tx.contains(statement.to_quad_pattern()).await.unwrap());
+}

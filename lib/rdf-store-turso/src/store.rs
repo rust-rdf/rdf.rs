@@ -27,6 +27,19 @@ impl TursoStore {
             .experimental_without_rowid(true)
             .build()
             .await?;
+        Self::with_database(db).await
+    }
+
+    /// Opens a store in a database that is already open: one that the
+    /// application has built with options of its own, such as encryption,
+    /// or keeps other data in. The store makes its tables in it, all named
+    /// `rdf_*`, unless they are there already, and touches no others.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be connected to, read, or
+    /// written.
+    pub async fn with_database(db: Database) -> Result<Self, TursoError> {
         let conn = db.connect()?;
         let version: SchemaVersion = match conn
             .query(

@@ -25,6 +25,19 @@ impl SqliteStore {
 
     pub async fn open(path: impl AsRef<str>) -> Result<Self, SqliteError> {
         let db = Builder::new_local(path.as_ref()).build().await?;
+        Self::with_database(db).await
+    }
+
+    /// Opens a store in a database that is already open: one that the
+    /// application has built with options of its own, such as encryption,
+    /// or keeps other data in. The store makes its tables in it, all named
+    /// `rdf_*`, unless they are there already, and touches no others.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be connected to, read, or
+    /// written.
+    pub async fn with_database(db: Database) -> Result<Self, SqliteError> {
         let conn = db.connect()?;
         // As the Turso adapter does, enforce no foreign keys: the schema
         // gives a literal without a datatype the datatype node 0, which no

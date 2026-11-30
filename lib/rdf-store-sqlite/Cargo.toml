@@ -41,6 +41,7 @@ xsd.workspace = true
 
 [dev-dependencies]
 #sparql-store.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 # Preview locally with: RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
