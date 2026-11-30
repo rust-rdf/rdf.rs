@@ -100,3 +100,21 @@ CREATE TABLE IF NOT EXISTS "rdf_quad_str" (
     PRIMARY KEY ("g", "s", "p", "o_dt", "o_lang", "o_dir", "o_val", "r_from"),
     CHECK ("o_dir" IN (0, 1, 2))
 ); -- WITHOUT ROWID;
+
+-- The open rows of each table by statement, which is what reads and writes
+-- look up, and the closed ones by the revision that removed them, which is
+-- what expunging looks up. A statement may have more than one open row,
+-- added by different revisions, so the first index is not unique.
+
+CREATE INDEX IF NOT EXISTS "rdf_triple_open" ON "rdf_triple" ("s", "p", "o") WHERE "r_to" IS NULL;
+CREATE INDEX IF NOT EXISTS "rdf_triple_closed" ON "rdf_triple" ("r_to") WHERE "r_to" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "rdf_triple_str_open" ON "rdf_triple_str" ("s", "p", "o_dt", "o_lang", "o_dir", "o_val") WHERE "r_to" IS NULL;
+CREATE INDEX IF NOT EXISTS "rdf_triple_str_closed" ON "rdf_triple_str" ("r_to") WHERE "r_to" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "rdf_triple_num_open" ON "rdf_triple_num" ("s", "p", "o_dt", "o_val") WHERE "r_to" IS NULL;
+CREATE INDEX IF NOT EXISTS "rdf_triple_num_closed" ON "rdf_triple_num" ("r_to") WHERE "r_to" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "rdf_quad_open" ON "rdf_quad" ("g", "s", "p", "o") WHERE "r_to" IS NULL;
+CREATE INDEX IF NOT EXISTS "rdf_quad_closed" ON "rdf_quad" ("r_to") WHERE "r_to" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "rdf_quad_str_open" ON "rdf_quad_str" ("g", "s", "p", "o_dt", "o_lang", "o_dir", "o_val") WHERE "r_to" IS NULL;
+CREATE INDEX IF NOT EXISTS "rdf_quad_str_closed" ON "rdf_quad_str" ("r_to") WHERE "r_to" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "rdf_quad_num_open" ON "rdf_quad_num" ("g", "s", "p", "o_dt", "o_val") WHERE "r_to" IS NULL;
+CREATE INDEX IF NOT EXISTS "rdf_quad_num_closed" ON "rdf_quad_num" ("r_to") WHERE "r_to" IS NOT NULL;

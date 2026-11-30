@@ -552,6 +552,33 @@ async fn a_transaction_begun_to_read_names_no_origin_and_expunges_nothing() {
 }
 
 #[tokio::test]
+async fn rows_are_indexed_by_statement_while_open_and_by_revision_once_closed() {
+    let (_directory, db, conn) = database().await;
+    let _store = TursoStore::with_database(db).await.unwrap();
+    let sql = "SELECT name FROM sqlite_schema
+                 WHERE type = 'index' AND name LIKE 'rdf%' ORDER BY name";
+    let mut rows = conn.query(sql, ()).await.unwrap();
+    let mut found: Vec<String> = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        found.push(row.get(0).unwrap());
+    }
+    let mut expected = Vec::new();
+    for table in [
+        "rdf_triple",
+        "rdf_triple_str",
+        "rdf_triple_num",
+        "rdf_quad",
+        "rdf_quad_str",
+        "rdf_quad_num",
+    ] {
+        expected.push(format!("{table}_closed"));
+        expected.push(format!("{table}_open"));
+    }
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
 async fn a_store_that_keeps_no_revisions_is_refused() {
     let (_directory, db, conn) = database().await;
     // As a build without the feature makes it.
