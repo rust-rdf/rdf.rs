@@ -29,8 +29,16 @@ type Language = String; // TODO
 /// read back spelled canonically again. A typed literal of `xsd:string`
 /// is the same RDF term as the plain string, and is held and read back as
 /// that.
+///
+/// In a store that keeps revisions, a write transaction that changes
+/// something is a revision of the store, and reads see only the
+/// statements that hold; see [`SqliteStore`](crate::SqliteStore).
 pub struct SqliteTransaction {
     pub(crate) tx: libsql::Transaction,
+    /// The revision that this transaction makes, in a store that keeps
+    /// revisions.
+    #[cfg(feature = "revisions")]
+    pub(crate) revision: crate::revision::Revision,
 }
 
 // A libsql transaction has no `Debug` of its own to show.
@@ -50,24 +58,15 @@ impl WriteTransaction for SqliteTransaction {
         Ok(self.tx.rollback().await?)
     }
 
-    async fn commit(self) -> Result<(), Self::Error> {
+    async fn commit(mut self) -> Result<(), Self::Error> {
+        self.finish().await?;
         Ok(self.tx.commit().await?)
     }
 
     async fn clear(&mut self) -> Result<(), Self::Error> {
         // Every statement goes. The interned nodes stay: they are no
         // statements, and later ones may use them again.
-        for sql in [
-            "DELETE FROM rdf_triple",
-            "DELETE FROM rdf_triple_str",
-            "DELETE FROM rdf_triple_num",
-            "DELETE FROM rdf_quad",
-            "DELETE FROM rdf_quad_str",
-            "DELETE FROM rdf_quad_num",
-        ] {
-            self.tx.execute(sql, ()).await?;
-        }
-        Ok(())
+        self.clear_rows().await
     }
 
     async fn insert(
@@ -129,7 +128,7 @@ impl WriteTransaction for SqliteTransaction {
                 let Some(o) = self.find_node(&o).await? else {
                     return Ok(());
                 };
-                self.delete_row(node_row(g, s, p, o)).await?;
+                self.remove_row(node_row(g, s, p, o)).await?;
             },
             o => {
                 let (o_dt, o_lang, o_dir, o_val) = literal_parts(&o)?;
@@ -141,7 +140,7 @@ impl WriteTransaction for SqliteTransaction {
                     Some(o_num) => number_row(g, s, p, o_dt, o_num),
                     None => string_row(g, s, p, o_dt, o_lang, o_dir, o_val),
                 };
-                self.delete_row(row).await?;
+                self.remove_row(row).await?;
             },
         }
         Ok(())
@@ -181,19 +180,45 @@ impl ReadTransaction for SqliteTransaction {
     }
 }
 
+/// How a store that keeps no revisions writes statements: a statement's row
+/// is written as it is added, and deleted as it is removed. A store that
+/// keeps revisions writes them as the `revision` module says.
+#[cfg(not(feature = "revisions"))]
 impl SqliteTransaction {
     /// Writes a statement's row, unless its table holds it already.
-    async fn insert_row(&mut self, row: Row) -> Result<bool, SqliteError> {
-        let count = self.tx.execute(&row.insert_sql(), row.values).await?;
-        Ok(count > 0)
-    }
-
-    /// Deletes a statement's row, if its table holds it.
-    async fn delete_row(&mut self, row: Row) -> Result<(), SqliteError> {
-        self.tx.execute(&row.delete_sql(), row.values).await?;
+    async fn insert_row(&mut self, row: Row) -> Result<(), SqliteError> {
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING",
+            row.table,
+            row.columns.join(", "),
+            row.parameters(),
+        );
+        self.tx.execute(&sql, row.values).await?;
         Ok(())
     }
 
+    /// Deletes a statement's row, if its table holds it.
+    async fn remove_row(&mut self, row: Row) -> Result<(), SqliteError> {
+        let sql = format!("DELETE FROM {} WHERE {}", row.table, row.matching());
+        self.tx.execute(&sql, row.values).await?;
+        Ok(())
+    }
+
+    /// Deletes every statement's row.
+    async fn clear_rows(&mut self) -> Result<(), SqliteError> {
+        for table in STATEMENT_TABLES {
+            self.tx.execute(&format!("DELETE FROM {table}"), ()).await?;
+        }
+        Ok(())
+    }
+
+    /// Does what is left to do before the transaction commits: nothing.
+    async fn finish(&mut self) -> Result<(), SqliteError> {
+        Ok(())
+    }
+}
+
+impl SqliteTransaction {
     /// The id of a node, if the store has interned it.
     async fn find_node(&self, term: &HeapTerm) -> Result<Option<NodeId>, SqliteError> {
         match term {
@@ -270,20 +295,23 @@ impl SqliteTransaction {
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, SqliteError>> {
         stream! {
-            let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val, np.val, no.kind, no.val, NULL, NULL
+            let sql = format!(r#"
+                {SELECT} ns.kind, ns.val, np.val, no.kind, no.val, NULL, NULL
                   FROM rdf_triple t
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
                   JOIN rdf_node no ON t.o = no.id
+                  {HOLDING}
                 UNION ALL
-                SELECT ns.kind, ns.val, np.val, no.kind, no.val, ng.kind, ng.val
+                {SELECT} ns.kind, ns.val, np.val, no.kind, no.val, ng.kind, ng.val
                   FROM rdf_quad t
                   JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
                   JOIN rdf_node no ON t.o = no.id
-            "#, ()).await?; // TODO: use the pattern
+                  {HOLDING}
+            "#);
+            let mut rows = self.tx.query(&sql, ()).await?; // TODO: use the pattern
 
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
@@ -304,22 +332,25 @@ impl SqliteTransaction {
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, SqliteError>> {
         stream! {
-            let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
+            let sql = format!(r#"
+                {SELECT} ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
                        NULL, NULL
                   FROM rdf_triple_str t
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
+                  {HOLDING}
                 UNION ALL
-                SELECT ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
+                {SELECT} ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
                        ng.kind, ng.val
                   FROM rdf_quad_str t
                   JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
-            "#, ()).await?; // TODO: use the pattern
+                  {HOLDING}
+            "#);
+            let mut rows = self.tx.query(&sql, ()).await?; // TODO: use the pattern
 
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
@@ -344,20 +375,23 @@ impl SqliteTransaction {
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, SqliteError>> {
         stream! {
-            let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val, np.val, nd.val, t.o_val, NULL, NULL
+            let sql = format!(r#"
+                {SELECT} ns.kind, ns.val, np.val, nd.val, t.o_val, NULL, NULL
                   FROM rdf_triple_num t
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
+                  {HOLDING}
                 UNION ALL
-                SELECT ns.kind, ns.val, np.val, nd.val, t.o_val, ng.kind, ng.val
+                {SELECT} ns.kind, ns.val, np.val, nd.val, t.o_val, ng.kind, ng.val
                   FROM rdf_quad_num t
                   JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
-            "#, ()).await?; // TODO: use the pattern
+                  {HOLDING}
+            "#);
+            let mut rows = self.tx.query(&sql, ()).await?; // TODO: use the pattern
 
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
@@ -376,6 +410,32 @@ impl SqliteTransaction {
         }
     }
 }
+
+/// How a read selects from a statement table, `t`: every row, as each is a
+/// statement.
+#[cfg(not(feature = "revisions"))]
+const SELECT: &str = "SELECT";
+#[cfg(not(feature = "revisions"))]
+const HOLDING: &str = "";
+
+/// How a read selects from a statement table, `t`, in a store that keeps
+/// revisions: only open rows, whose statements hold, and each statement
+/// once, as more than one open row may hold it.
+#[cfg(feature = "revisions")]
+const SELECT: &str = "SELECT DISTINCT";
+#[cfg(feature = "revisions")]
+const HOLDING: &str = "WHERE t.r_to IS NULL";
+
+/// The tables that hold statements: those of the default graph, and those
+/// of named graphs.
+pub(crate) const STATEMENT_TABLES: [&str; 6] = [
+    "rdf_triple",
+    "rdf_triple_str",
+    "rdf_triple_num",
+    "rdf_quad",
+    "rdf_quad_str",
+    "rdf_quad_num",
+];
 
 /// The name of the graph that a statement is in, unless it is in the
 /// default graph, which the default-graph marker stands for too.
@@ -529,10 +589,10 @@ fn row_number(value: libsql::Value) -> Result<Number, SqliteError> {
 /// or its like; one in a named graph, of a table with one, `rdf_quad` or
 /// its like. The object decides which of each: a node, a number, or a
 /// literal held by its spelling.
-struct Row {
-    table: &'static str,
-    columns: &'static [&'static str],
-    values: Vec<libsql::Value>,
+pub(crate) struct Row {
+    pub(crate) table: &'static str,
+    pub(crate) columns: &'static [&'static str],
+    pub(crate) values: Vec<libsql::Value>,
 }
 
 impl Row {
@@ -562,22 +622,18 @@ impl Row {
         }
     }
 
-    fn insert_sql(&self) -> String {
-        let placeholders = alloc::vec!["?"; self.columns.len()].join(", ");
-        format!(
-            "INSERT INTO {} ({}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
-            self.table,
-            self.columns.join(", "),
-        )
+    /// The parameters that the statement's values are bound to, numbered
+    /// in the order of its columns.
+    pub(crate) fn parameters(&self) -> String {
+        let parameters: Vec<_> = (1..=self.columns.len()).map(|i| format!("?{i}")).collect();
+        parameters.join(", ")
     }
 
-    fn delete_sql(&self) -> String {
-        format!("DELETE FROM {} WHERE {}", self.table, self.matching())
-    }
-
-    /// The condition that a statement's row meets.
-    fn matching(&self) -> String {
-        let columns: Vec<_> = self.columns.iter().map(|c| format!("{c} = ?")).collect();
+    /// The condition that the statement's rows meet, with its values bound
+    /// to the parameters numbered in the order of its columns.
+    pub(crate) fn matching(&self) -> String {
+        let columns = self.columns.iter().enumerate();
+        let columns: Vec<_> = columns.map(|(i, c)| format!("{c} = ?{}", i + 1)).collect();
         columns.join(" AND ")
     }
 }

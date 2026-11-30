@@ -34,6 +34,21 @@ pub enum SqliteError {
     #[error("unknown base direction in the store: {0}")]
     UnknownBaseDirection(i64),
 
+    /// The store keeps revisions, which a build without the `revisions`
+    /// feature cannot.
+    #[error("the store keeps revisions, which needs the `revisions` feature")]
+    StoreWithRevisions,
+
+    /// The store keeps no revisions, which a build with the `revisions`
+    /// feature needs.
+    #[error("the store keeps no revisions, which the `revisions` feature needs")]
+    StoreWithoutRevisions,
+
+    /// The store's epoch, which the times of its revisions count from, is
+    /// missing or before the Unix epoch.
+    #[error("invalid epoch in the store")]
+    InvalidEpoch,
+
     #[error("read-only transaction")]
     ReadOnly,
 

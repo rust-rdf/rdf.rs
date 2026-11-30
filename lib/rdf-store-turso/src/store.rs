@@ -1,6 +1,8 @@
 // This is free and unencumbered software released into the public domain.
 
 use super::{SCHEMA_SQL, SCHEMA_VERSION, SchemaVersion, TursoError, TursoTransaction, Tx};
+#[cfg(feature = "revisions")]
+use crate::{clock::Clock, revision};
 use alloc::{string::ToString, sync::Arc};
 use core::sync::atomic::AtomicBool;
 use rdf_store::Store;
@@ -10,6 +12,17 @@ use turso::{Builder, Connection, Database};
 /// graph and in named graphs, named by IRIs or blank nodes. The
 /// default-graph marker is accepted as an alias for a quad's `None`
 /// context; the `urn:rdf:default-graph` IRI names a graph like any other.
+///
+/// # Revisions
+///
+/// With the `revisions` feature, the store keeps revisions. A write
+/// transaction that changes something is a revision, stamped with a time
+/// by the store's hybrid logical clock: the milliseconds since the store's
+/// epoch, 2026-01-01, in its high bits and a counter in its low 16 bits,
+/// so that times never repeat or go back. A statement's rows name the
+/// revision that added it and the one that removed it, if any: a removed
+/// statement's row is kept, so the store holds its history, and reads see
+/// only the statements that hold.
 #[allow(unused)]
 #[derive(Debug)]
 pub struct TursoStore {
@@ -19,6 +32,9 @@ pub struct TursoStore {
     /// Whether a transaction was dropped before it was finished, and is to
     /// be rolled back before the next one begins.
     pub(crate) dropped: Arc<AtomicBool>,
+    /// The store's clock, which stamps its revisions.
+    #[cfg(feature = "revisions")]
+    pub(crate) clock: Arc<Clock>,
 }
 
 impl TursoStore {
@@ -42,7 +58,10 @@ impl TursoStore {
     /// # Errors
     ///
     /// Returns an error if the database cannot be connected to, read, or
-    /// written.
+    /// written. A store that keeps revisions is refused without the
+    /// `revisions` feature, with [`TursoError::StoreWithRevisions`], and
+    /// one that keeps none is refused with it, with
+    /// [`TursoError::StoreWithoutRevisions`].
     pub async fn with_database(db: Database) -> Result<Self, TursoError> {
         let conn = db.connect()?;
         // Every row refers only to nodes that are there, a literal's
@@ -72,13 +91,44 @@ impl TursoStore {
                 }
             },
         };
+        // A store keeps revisions or not as it was made, and opens only in
+        // a build that does the same.
+        let revisions = keeps_revisions(&conn).await?;
+        #[cfg(not(feature = "revisions"))]
+        if revisions {
+            return Err(TursoError::StoreWithRevisions);
+        }
+        #[cfg(feature = "revisions")]
+        if !revisions {
+            return Err(TursoError::StoreWithoutRevisions);
+        }
+        #[cfg(feature = "revisions")]
+        let clock = Arc::new(revision::clock(&conn).await?);
         Ok(Self {
             version,
             db,
             conn,
             dropped: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "revisions")]
+            clock,
         })
     }
+
+    /// A transaction of this store's, on a transaction of its connection.
+    fn transaction(&self, tx: Tx) -> TursoTransaction {
+        TursoTransaction {
+            tx,
+            #[cfg(feature = "revisions")]
+            revision: revision::Revision::new(self.clock.clone()),
+        }
+    }
+}
+
+/// Whether a database's store keeps revisions, as its configuration says.
+async fn keeps_revisions(conn: &Connection) -> Result<bool, TursoError> {
+    let sql = "SELECT 1 FROM rdf_config WHERE key = 'revisions'";
+    let mut rows = conn.query(sql, ()).await?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// # Cancel safety
@@ -105,11 +155,11 @@ impl Store for TursoStore {
 
     async fn read(&mut self) -> Result<Self::Read, Self::Error> {
         let tx = Tx::begin(&self.conn, &self.dropped).await?;
-        Ok(TursoTransaction { tx })
+        Ok(self.transaction(tx))
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
         let tx = Tx::begin(&self.conn, &self.dropped).await?;
-        Ok(TursoTransaction { tx })
+        Ok(self.transaction(tx))
     }
 }

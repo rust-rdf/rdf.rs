@@ -14,6 +14,11 @@
 //!
 //! The storage API and driver require `std`. `alloc` alone does not enable the
 //! driver or expose a storage implementation.
+//!
+//! With `revisions`, the store keeps revisions: the history of its
+//! statements, as the [`SqliteStore`] documentation describes. Its schema
+//! is extended for them, so a database made with the feature opens only in
+//! a build with it, and one made without it only in a build without it.
 
 #![no_std]
 #![cfg(feature = "std")]
@@ -28,10 +33,16 @@ extern crate std;
 
 pub use rdf_store::{ReadTransaction, Store, StoreOptions, WriteTransaction};
 
+#[cfg(feature = "revisions")]
+mod clock;
+
 mod error;
 pub use error::*;
 
 mod number;
+
+#[cfg(feature = "revisions")]
+mod revision;
 
 mod schema;
 pub use schema::*;

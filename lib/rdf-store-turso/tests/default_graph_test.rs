@@ -393,6 +393,22 @@ async fn making_its_tables_drops_nothing_that_is_there() {
     assert_eq!(row.get::<String>(0).unwrap(), "urn:kept");
 }
 
+#[cfg(not(feature = "revisions"))]
+#[tokio::test]
+async fn a_store_that_keeps_revisions_is_refused_without_the_feature() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let path = path.to_str().unwrap();
+    let db = turso::Builder::new_local(path).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    // As a build with the feature makes it.
+    conn.execute_batch(include_str!("../etc/revisions.sql"))
+        .await
+        .unwrap();
+    let opened = TursoStore::with_database(db).await;
+    assert!(matches!(opened, Err(TursoError::StoreWithRevisions)));
+}
+
 #[tokio::test]
 async fn every_literal_refers_to_its_datatype() {
     let directory = tempfile::tempdir().unwrap();
@@ -547,7 +563,14 @@ async fn numbers_spelled_canonically_are_held_as_numbers() {
     let count = |table: &'static str| {
         let conn = &conn;
         async move {
-            let sql = format!("SELECT count(*) FROM {table}");
+            // A store that keeps revisions keeps a removed statement's row,
+            // closed: only the open rows are its statements.
+            let open = if cfg!(feature = "revisions") {
+                " WHERE r_to IS NULL"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT count(*) FROM {table}{open}");
             let mut rows = conn.query(&sql, ()).await.unwrap();
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
         }

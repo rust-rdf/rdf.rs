@@ -30,6 +30,7 @@ std = ["alloc", "rdf-model/std", "rdf-store/std", "futures/std", "dep:async-stre
 unstable = []
 
 # Features:
+revisions = []
 
 [dependencies]
 aquamarine.workspace = true

@@ -29,6 +29,9 @@ alloc = ["rdf-model/alloc", "rdf-store/alloc"]
 std = ["alloc", "rdf-model/std", "rdf-store/std", "futures/std", "dep:async-stream", "dep:libsql"]
 unstable = []
 
+# Features:
+revisions = []
+
 [dependencies]
 aquamarine.workspace = true
 async-stream = { workspace = true, optional = true }
