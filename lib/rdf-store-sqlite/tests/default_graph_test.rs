@@ -294,3 +294,34 @@ async fn one_transaction_is_held_at_a_time() {
     drop(second);
     assert!(store.write().await.is_ok());
 }
+
+#[tokio::test]
+async fn making_its_tables_drops_nothing_that_is_there() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared.db");
+    let path = path.to_str().unwrap();
+    // One of the store's tables, already there with a row in it, as after
+    // an opening that was cut short before the store's tables were all made.
+    let db = libsql::Builder::new_local(path).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "CREATE TABLE rdf_node (id integer PRIMARY KEY, kind integer, val text)",
+        (),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rdf_node (kind, val) VALUES (0, 'urn:kept')",
+        (),
+    )
+    .await
+    .unwrap();
+
+    SqliteStore::with_database(db).await.unwrap();
+    let mut rows = conn
+        .query("SELECT val FROM rdf_node WHERE kind = 0", ())
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "urn:kept");
+}

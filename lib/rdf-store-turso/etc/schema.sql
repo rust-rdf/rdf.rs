@@ -1,12 +1,5 @@
 -- This is free and unencumbered software released into the public domain.
 
-DROP TABLE IF EXISTS "rdf_quad";
-DROP TABLE IF EXISTS "rdf_triple_str";
-DROP TABLE IF EXISTS "rdf_triple_num";
-DROP TABLE IF EXISTS "rdf_triple";
-DROP TABLE IF EXISTS "rdf_node";
-DROP TABLE IF EXISTS "rdf_config";
-
 CREATE TABLE IF NOT EXISTS "rdf_config" (
     "key" text NOT NULL,
     "val" numeric NOT NULL,
