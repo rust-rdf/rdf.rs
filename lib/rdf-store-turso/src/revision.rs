@@ -14,10 +14,14 @@
 //! the revision added and then removed is deleted, and one that it closed
 //! and then added again is opened again. A revision whose changes were all
 //! undone is deleted as it commits.
+//!
+//! A revision's origin says who made it, as a node. It has none unless its
+//! transaction names one.
 
-use super::{Row, STATEMENT_TABLES, TursoError, TursoTransaction};
+use super::{Row, STATEMENT_TABLES, TursoError, TursoTransaction, id};
 use crate::clock::Clock;
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String, sync::Arc, vec};
+use rdf_model::HeapTerm;
 
 /// The revision that a transaction makes, once it changes something.
 #[derive(Debug)]
@@ -26,6 +30,8 @@ pub(crate) struct Revision {
     clock: Arc<Clock>,
     /// The revision's id, once it is made.
     id: Option<i64>,
+    /// Who makes the revision, if the transaction has named them.
+    origin: Option<HeapTerm>,
     /// How many rows the revision has added.
     added: u64,
     /// How many rows the revision has closed.
@@ -37,6 +43,7 @@ impl Revision {
         Self {
             clock,
             id: None,
+            origin: None,
             added: 0,
             closed: 0,
         }
@@ -61,6 +68,37 @@ pub(crate) async fn clock(conn: &turso::Connection) -> Result<Clock, TursoError>
 }
 
 impl TursoTransaction {
+    /// Names the origin of this transaction's revision: who makes it, as a
+    /// node, which the store interns as it does a statement's. Only a store
+    /// that keeps revisions, with the `revisions` feature, has this.
+    ///
+    /// The origin is interned only once the transaction changes
+    /// something, so a transaction that changes nothing leaves no trace of
+    /// it either. Naming another origin replaces the first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TursoError::InvalidLiteralTerm`] if the origin is a
+    /// literal, and [`TursoError::InvalidDefaultGraphTerm`] if it is the
+    /// default-graph marker.
+    pub async fn set_origin(&mut self, origin: impl Into<HeapTerm>) -> Result<(), TursoError> {
+        let origin = origin.into();
+        match &origin {
+            HeapTerm::Iri(_) | HeapTerm::BNode(_) => {},
+            HeapTerm::DefaultGraph => return Err(TursoError::InvalidDefaultGraphTerm),
+            _ => return Err(TursoError::InvalidLiteralTerm),
+        }
+        if let Some(revision) = self.revision.id {
+            let node = self.intern_node(&origin).await?;
+            let sql = "UPDATE rdf_revision SET origin = ?1 WHERE id = ?2";
+            self.tx
+                .execute(sql, vec![id(node), turso::Value::Integer(revision)])
+                .await?;
+        }
+        self.revision.origin = Some(origin);
+        Ok(())
+    }
+
     /// Adds a statement, unless it holds already: opens its rows again if
     /// this revision closed them, and otherwise adds a row.
     pub(crate) async fn insert_row(&mut self, row: Row) -> Result<(), TursoError> {
@@ -141,11 +179,16 @@ impl TursoTransaction {
         Ok(())
     }
 
-    /// Makes this transaction's revision, stamped by the store's clock.
+    /// Makes this transaction's revision, stamped by the store's clock, of
+    /// the origin that the transaction named, if any.
     async fn new_revision(&mut self) -> Result<i64, TursoError> {
-        let time = self.revision.clock.tick();
-        let sql = "INSERT INTO rdf_revision (time) VALUES (?1) RETURNING id";
-        let mut rows = self.tx.query(sql, [time]).await?;
+        let origin = match self.revision.origin.clone() {
+            Some(origin) => id(self.intern_node(&origin).await?),
+            None => turso::Value::Null,
+        };
+        let time = turso::Value::Integer(self.revision.clock.tick());
+        let sql = "INSERT INTO rdf_revision (time, origin) VALUES (?1, ?2) RETURNING id";
+        let mut rows = self.tx.query(sql, vec![time, origin]).await?;
         let row = rows.next().await?.expect("should return a row");
         let id = row.get::<i64>(0)?;
         self.revision.id = Some(id);

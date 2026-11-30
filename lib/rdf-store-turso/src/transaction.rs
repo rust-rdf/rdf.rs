@@ -305,7 +305,7 @@ impl TursoTransaction {
         }
     }
 
-    async fn intern_node(&mut self, term: &HeapTerm) -> Result<NodeId, TursoError> {
+    pub(crate) async fn intern_node(&mut self, term: &HeapTerm) -> Result<NodeId, TursoError> {
         Ok(match term {
             HeapTerm::Iri(val) => self.intern_iri(val).await?,
             HeapTerm::BNode(val) => self.intern_bnode(val).await?,
@@ -736,6 +736,6 @@ fn string_row(
 
 /// A node's id as the driver binds it. It is a row id, which SQLite keeps
 /// as a positive signed 64-bit integer.
-fn id(id: NodeId) -> turso::Value {
+pub(crate) fn id(id: NodeId) -> turso::Value {
     turso::Value::Integer(id as i64)
 }

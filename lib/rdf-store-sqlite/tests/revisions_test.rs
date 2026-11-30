@@ -72,6 +72,25 @@ async fn revisions(conn: &libsql::Connection) -> Vec<(i64, i64)> {
     found
 }
 
+/// The origins of the store's revisions, in order, by their nodes' values.
+async fn origins(conn: &libsql::Connection) -> Vec<Option<String>> {
+    let sql = "SELECT n.val FROM rdf_revision r
+                 LEFT JOIN rdf_node n ON n.id = r.origin ORDER BY r.id";
+    let mut rows = conn.query(sql, ()).await.unwrap();
+    let mut found = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        found.push(row.get(0).unwrap());
+    }
+    found
+}
+
+/// Whether the store has interned a node of a value.
+async fn interned(conn: &libsql::Connection, val: &str) -> bool {
+    let sql = "SELECT 1 FROM rdf_node WHERE val = ?1";
+    let mut rows = conn.query(sql, [val]).await.unwrap();
+    rows.next().await.unwrap().is_some()
+}
+
 /// The milliseconds since the store's epoch, 2026-01-01.
 fn millis_now() -> i64 {
     let epoch = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
@@ -261,6 +280,50 @@ async fn a_statement_held_by_more_than_one_row_is_read_once_and_removed_whole() 
         rows(&conn, "rdf_triple_str").await,
         [(1, Some(3)), (2, Some(3))]
     );
+}
+
+#[tokio::test]
+async fn a_revision_has_the_origin_that_its_transaction_names() {
+    let (_directory, db, conn) = database().await;
+    let mut store = SqliteStore::with_database(db).await.unwrap();
+
+    // Named before the transaction's first change, after it, or not at all.
+    let mut tx = store.write().await.unwrap();
+    tx.set_origin(HeapTerm::iri("urn:origin")).await.unwrap();
+    tx.insert(statement("a")).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    tx.insert(statement("b")).await.unwrap();
+    tx.set_origin(HeapTerm::bnode("origin")).await.unwrap();
+    tx.commit().await.unwrap();
+    insert(&mut store, &statement("c")).await;
+
+    let origins = origins(&conn).await;
+    let expected = [Some("urn:origin"), Some("origin"), None];
+    assert_eq!(origins, expected.map(|origin| origin.map(String::from)));
+}
+
+#[tokio::test]
+async fn a_transaction_that_changes_nothing_interns_no_origin() {
+    let (_directory, db, conn) = database().await;
+    let mut store = SqliteStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    tx.set_origin(HeapTerm::iri("urn:origin")).await.unwrap();
+    tx.remove(statement("a")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(revisions(&conn).await.is_empty());
+    assert!(!interned(&conn, "urn:origin").await);
+}
+
+#[tokio::test]
+async fn only_a_node_can_be_an_origin() {
+    let (_directory, db, _conn) = database().await;
+    let mut store = SqliteStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    let literal = tx.set_origin(HeapTerm::string("origin")).await;
+    assert!(matches!(literal, Err(SqliteError::InvalidLiteralTerm)));
+    let marker = tx.set_origin(HeapTerm::DefaultGraph).await;
+    assert!(matches!(marker, Err(SqliteError::InvalidDefaultGraphTerm)));
 }
 
 #[tokio::test]

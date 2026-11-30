@@ -22,7 +22,8 @@ use turso::{Builder, Connection, Database};
 /// so that times never repeat or go back. A statement's rows name the
 /// revision that added it and the one that removed it, if any: a removed
 /// statement's row is kept, so the store holds its history, and reads see
-/// only the statements that hold.
+/// only the statements that hold. A revision may also have an origin, who
+/// made it, which its transaction names with `set_origin`.
 #[allow(unused)]
 #[derive(Debug)]
 pub struct TursoStore {
