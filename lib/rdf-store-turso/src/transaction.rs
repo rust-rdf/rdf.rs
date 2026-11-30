@@ -5,6 +5,7 @@ use super::{
     number::{self, Number},
 };
 use alloc::{
+    format,
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
@@ -146,19 +147,17 @@ impl WriteTransaction for TursoTransaction {
         match stored_form(statement.object().clone()) {
             o @ (Iri(_) | BNode(_)) => {
                 let o = self.intern_node(&o).await?;
-                self.insert_triple(g, s, p, o).await?;
+                self.insert_row(node_row(g, s, p, o)).await?;
             },
             o => {
-                let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
+                let (o_dt, o_lang, o_dir, o_val) = literal_parts(&o)?;
                 let o_num = number::number(&o_dt, o_val);
                 let o_dt = self.intern_iri(&o_dt.iri_string()).await?;
-                match o_num {
-                    Some(o_num) => self.insert_triple_num(g, s, p, o_dt, o_num).await?,
-                    None => {
-                        self.insert_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
-                            .await?
-                    },
+                let row = match o_num {
+                    Some(o_num) => number_row(g, s, p, o_dt, o_num),
+                    None => string_row(g, s, p, o_dt, o_lang, o_dir, o_val),
                 };
+                self.insert_row(row).await?;
             },
         }
         Ok(())
@@ -191,21 +190,19 @@ impl WriteTransaction for TursoTransaction {
                 let Some(o) = self.find_node(&o).await? else {
                     return Ok(());
                 };
-                self.delete_triple(g, s, p, o).await?;
+                self.delete_row(node_row(g, s, p, o)).await?;
             },
             o => {
-                let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
+                let (o_dt, o_lang, o_dir, o_val) = literal_parts(&o)?;
                 let o_num = number::number(&o_dt, o_val);
                 let Some(o_dt) = self.find_node_id(0, &o_dt.iri_string()).await? else {
                     return Ok(());
                 };
-                match o_num {
-                    Some(o_num) => self.delete_triple_num(g, s, p, o_dt, o_num).await?,
-                    None => {
-                        self.delete_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
-                            .await?
-                    },
-                }
+                let row = match o_num {
+                    Some(o_num) => number_row(g, s, p, o_dt, o_num),
+                    None => string_row(g, s, p, o_dt, o_lang, o_dir, o_val),
+                };
+                self.delete_row(row).await?;
             },
         }
         Ok(())
@@ -246,222 +243,15 @@ impl ReadTransaction for TursoTransaction {
 }
 
 impl TursoTransaction {
-    /// Writes a statement whose object is a node, into the default graph or
-    /// a named one.
-    async fn insert_triple(
-        &mut self,
-        g: Option<NodeId>,
-        s: NodeId,
-        p: NodeId,
-        o: NodeId,
-    ) -> Result<bool, TursoError> {
-        let count = match g {
-            None => {
-                self.tx
-                    .execute(
-                        "INSERT INTO rdf_triple (s, p, o) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                        (s, p, o),
-                    )
-                    .await?
-            },
-            Some(g) => self
-                .tx
-                .execute(
-                    "INSERT INTO rdf_quad (g, s, p, o) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    (g, s, p, o),
-                )
-                .await?,
-        };
+    /// Writes a statement's row, unless its table holds it already.
+    async fn insert_row(&mut self, row: Row) -> Result<bool, TursoError> {
+        let count = self.tx.execute(&row.insert_sql(), row.values).await?;
         Ok(count > 0)
     }
 
-    /// Writes a statement whose object is a literal held as a number, into
-    /// the default graph or a named one.
-    async fn insert_triple_num(
-        &mut self,
-        g: Option<NodeId>,
-        s: NodeId,
-        p: NodeId,
-        o_dt: NodeId,
-        o_num: Number,
-    ) -> Result<bool, TursoError> {
-        let o_num = sql_number(o_num);
-        let count = match g {
-            None => {
-                self.tx
-                    .execute(
-                        r#"
-                        INSERT INTO rdf_triple_num (s, p, o_dt, o_val) VALUES (?, ?, ?, ?)
-                          ON CONFLICT DO NOTHING
-                        "#,
-                        (s, p, o_dt, o_num),
-                    )
-                    .await?
-            },
-            Some(g) => {
-                self.tx
-                    .execute(
-                        r#"
-                        INSERT INTO rdf_quad_num (g, s, p, o_dt, o_val) VALUES (?, ?, ?, ?, ?)
-                          ON CONFLICT DO NOTHING
-                        "#,
-                        (g, s, p, o_dt, o_num),
-                    )
-                    .await?
-            },
-        };
-        Ok(count > 0)
-    }
-
-    /// Deletes a statement whose object is a literal held as a number, from
-    /// the default graph or a named one.
-    async fn delete_triple_num(
-        &mut self,
-        g: Option<NodeId>,
-        s: NodeId,
-        p: NodeId,
-        o_dt: NodeId,
-        o_num: Number,
-    ) -> Result<(), TursoError> {
-        let o_num = sql_number(o_num);
-        match g {
-            None => {
-                self.tx
-                    .execute(
-                        r#"
-                        DELETE FROM rdf_triple_num
-                          WHERE s = ? AND p = ? AND o_dt = ? AND o_val = ?
-                        "#,
-                        (s, p, o_dt, o_num),
-                    )
-                    .await?
-            },
-            Some(g) => {
-                self.tx
-                    .execute(
-                        r#"
-                        DELETE FROM rdf_quad_num
-                          WHERE g = ? AND s = ? AND p = ? AND o_dt = ? AND o_val = ?
-                        "#,
-                        (g, s, p, o_dt, o_num),
-                    )
-                    .await?
-            },
-        };
-        Ok(())
-    }
-
-    /// Writes a statement whose object is a literal held by its spelling,
-    /// into the default graph or a named one.
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_triple_str(
-        &mut self,
-        g: Option<NodeId>,
-        s: NodeId,
-        p: NodeId,
-        o_dt: NodeId,
-        o_lang: &str,
-        o_dir: i64,
-        o_val: &str,
-    ) -> Result<bool, TursoError> {
-        let count = match g {
-            None => {
-                self.tx
-                    .execute(
-                        r#"
-                        INSERT INTO rdf_triple_str (s, p, o_dt, o_lang, o_dir, o_val)
-                          VALUES (?, ?, ?, ?, ?, ?)
-                          ON CONFLICT DO NOTHING
-                        "#,
-                        (s, p, o_dt, o_lang, o_dir, o_val),
-                    )
-                    .await?
-            },
-            Some(g) => {
-                self.tx
-                    .execute(
-                        r#"
-                        INSERT INTO rdf_quad_str (g, s, p, o_dt, o_lang, o_dir, o_val)
-                          VALUES (?, ?, ?, ?, ?, ?, ?)
-                          ON CONFLICT DO NOTHING
-                        "#,
-                        (g, s, p, o_dt, o_lang, o_dir, o_val),
-                    )
-                    .await?
-            },
-        };
-        Ok(count > 0)
-    }
-
-    /// Deletes a statement whose object is a node, from the default graph
-    /// or a named one.
-    async fn delete_triple(
-        &mut self,
-        g: Option<NodeId>,
-        s: NodeId,
-        p: NodeId,
-        o: NodeId,
-    ) -> Result<(), TursoError> {
-        match g {
-            None => {
-                self.tx
-                    .execute(
-                        "DELETE FROM rdf_triple WHERE s = ? AND p = ? AND o = ?",
-                        (s, p, o),
-                    )
-                    .await?
-            },
-            Some(g) => {
-                self.tx
-                    .execute(
-                        "DELETE FROM rdf_quad WHERE g = ? AND s = ? AND p = ? AND o = ?",
-                        (g, s, p, o),
-                    )
-                    .await?
-            },
-        };
-        Ok(())
-    }
-
-    /// Deletes a statement whose object is a literal held by its spelling,
-    /// from the default graph or a named one.
-    #[allow(clippy::too_many_arguments)]
-    async fn delete_triple_str(
-        &mut self,
-        g: Option<NodeId>,
-        s: NodeId,
-        p: NodeId,
-        o_dt: NodeId,
-        o_lang: &str,
-        o_dir: i64,
-        o_val: &str,
-    ) -> Result<(), TursoError> {
-        match g {
-            None => {
-                self.tx
-                    .execute(
-                        r#"
-                        DELETE FROM rdf_triple_str
-                          WHERE s = ? AND p = ? AND o_dt = ? AND o_lang = ? AND o_dir = ?
-                            AND o_val = ?
-                        "#,
-                        (s, p, o_dt, o_lang, o_dir, o_val),
-                    )
-                    .await?
-            },
-            Some(g) => {
-                self.tx
-                    .execute(
-                        r#"
-                        DELETE FROM rdf_quad_str
-                          WHERE g = ? AND s = ? AND p = ? AND o_dt = ? AND o_lang = ?
-                            AND o_dir = ? AND o_val = ?
-                        "#,
-                        (g, s, p, o_dt, o_lang, o_dir, o_val),
-                    )
-                    .await?
-            },
-        };
+    /// Deletes a statement's row, if its table holds it.
+    async fn delete_row(&mut self, row: Row) -> Result<(), TursoError> {
+        self.tx.execute(&row.delete_sql(), row.values).await?;
         Ok(())
     }
 
@@ -725,7 +515,7 @@ fn stored_form(term: HeapTerm) -> HeapTerm {
 /// Without a language tag, the tag is empty; without a base direction, the
 /// direction is 0, and otherwise 1 for left to right and 2 for right to
 /// left.
-fn literal_row(term: &HeapTerm) -> Result<(Datatype, &str, i64, &str), TursoError> {
+fn literal_parts(term: &HeapTerm) -> Result<(Datatype, &str, i64, &str), TursoError> {
     Ok(match term {
         HeapTerm::String(value) => (Datatype::Xsd(xsd::STRING), "", 0, value),
         HeapTerm::TaggedString(value, language, None) => {
@@ -793,4 +583,103 @@ fn row_number(value: turso::Value) -> Result<Number, TursoError> {
         turso::Value::Real(value) => Ok(Number::Real(value)),
         _ => Err(TursoError::InvalidNumber),
     }
+}
+
+/// A statement as a row of one of the statement tables. A statement in the
+/// default graph is a row of a table without a graph column, `rdf_triple`
+/// or its like; one in a named graph, of a table with one, `rdf_quad` or
+/// its like. The object decides which of each: a node, a number, or a
+/// literal held by its spelling.
+struct Row {
+    table: &'static str,
+    columns: &'static [&'static str],
+    values: Vec<turso::Value>,
+}
+
+impl Row {
+    /// The row of a statement that is in the named graph `g`, if any, and
+    /// otherwise in the default graph.
+    fn new(
+        g: Option<NodeId>,
+        tables: [&'static str; 2],
+        columns: &'static [&'static str],
+        mut values: Vec<turso::Value>,
+    ) -> Self {
+        // The columns begin with the graph's, which a triple table lacks.
+        match g {
+            None => Self {
+                table: tables[0],
+                columns: &columns[1..],
+                values,
+            },
+            Some(g) => {
+                values.insert(0, id(g));
+                Self {
+                    table: tables[1],
+                    columns,
+                    values,
+                }
+            },
+        }
+    }
+
+    fn insert_sql(&self) -> String {
+        let placeholders = alloc::vec!["?"; self.columns.len()].join(", ");
+        format!(
+            "INSERT INTO {} ({}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+            self.table,
+            self.columns.join(", "),
+        )
+    }
+
+    fn delete_sql(&self) -> String {
+        format!("DELETE FROM {} WHERE {}", self.table, self.matching())
+    }
+
+    /// The condition that a statement's row meets.
+    fn matching(&self) -> String {
+        let columns: Vec<_> = self.columns.iter().map(|c| format!("{c} = ?")).collect();
+        columns.join(" AND ")
+    }
+}
+
+/// The row of a statement whose object is a node.
+fn node_row(g: Option<NodeId>, s: NodeId, p: NodeId, o: NodeId) -> Row {
+    let values = alloc::vec![id(s), id(p), id(o)];
+    Row::new(g, ["rdf_triple", "rdf_quad"], &["g", "s", "p", "o"], values)
+}
+
+/// The row of a statement whose object is a literal held as a number.
+fn number_row(g: Option<NodeId>, s: NodeId, p: NodeId, o_dt: NodeId, o_num: Number) -> Row {
+    let values = alloc::vec![id(s), id(p), id(o_dt), sql_number(o_num)];
+    let columns = &["g", "s", "p", "o_dt", "o_val"];
+    Row::new(g, ["rdf_triple_num", "rdf_quad_num"], columns, values)
+}
+
+/// The row of a statement whose object is a literal held by its spelling.
+fn string_row(
+    g: Option<NodeId>,
+    s: NodeId,
+    p: NodeId,
+    o_dt: NodeId,
+    o_lang: &str,
+    o_dir: i64,
+    o_val: &str,
+) -> Row {
+    let values = alloc::vec![
+        id(s),
+        id(p),
+        id(o_dt),
+        turso::Value::Text(o_lang.into()),
+        turso::Value::Integer(o_dir),
+        turso::Value::Text(o_val.into()),
+    ];
+    let columns = &["g", "s", "p", "o_dt", "o_lang", "o_dir", "o_val"];
+    Row::new(g, ["rdf_triple_str", "rdf_quad_str"], columns, values)
+}
+
+/// A node's id as the driver binds it. It is a row id, which SQLite keeps
+/// as a positive signed 64-bit integer.
+fn id(id: NodeId) -> turso::Value {
+    turso::Value::Integer(id as i64)
 }
