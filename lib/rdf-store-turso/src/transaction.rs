@@ -37,8 +37,9 @@ type Language = String; // TODO
 ///
 /// A transaction begun to read, by `read`, changes nothing. As in RDF.rs's
 /// other stores, whatever would change the store is refused there as
-/// [`TursoError::ReadOnly`], even where it would change nothing. It still
-/// ends by being committed, rolled back, or dropped.
+/// [`TursoError::ReadOnly`], even where it would change nothing, and its
+/// [`connection`](Self::connection) refuses to change the database. It
+/// still ends by being committed, rolled back, or dropped.
 ///
 /// In a store that keeps revisions, a write transaction that changes
 /// something is a revision of the store, and reads see only the
@@ -72,20 +73,27 @@ impl Tx {
     /// unfinished. Only that one is rolled back: a transaction that is still
     /// held makes this fail instead, and one whose commit went through
     /// before it was dropped is left as it is.
+    ///
+    /// Once the transaction has begun, its connection may change the
+    /// database only if it is to write, as [`query_only`] says.
     pub(crate) async fn begin(
         conn: &turso::Connection,
         dropped: &Arc<AtomicBool>,
+        writable: bool,
     ) -> Result<Self, turso::Error> {
         let conn = conn.clone();
         if dropped.swap(false, Ordering::SeqCst) && !conn.is_autocommit()? {
             conn.execute("ROLLBACK", ()).await?;
         }
         conn.execute("BEGIN DEFERRED", ()).await?;
-        Ok(Self {
+        let tx = Self {
             conn,
             dropped: dropped.clone(),
             finished: false,
-        })
+        };
+        // Should this fail, the transaction is rolled back once dropped.
+        tx.conn.execute(query_only(writable), ()).await?;
+        Ok(tx)
     }
 
     async fn commit(mut self) -> Result<(), turso::Error> {
@@ -300,8 +308,9 @@ impl TursoTransaction {
     /// ends. End it only by committing or rolling it back, never by a
     /// statement such as `COMMIT` on the connection, and change the store's
     /// own tables, whose names begin with `rdf_`, only through the
-    /// transaction. In a transaction begun to read, make no change through
-    /// the connection either.
+    /// transaction. In a transaction begun to read, the connection refuses
+    /// to change the database: the store turns SQLite's `query_only` pragma
+    /// on as such a transaction begins, and off as one begun to write does.
     pub fn connection(&self) -> &turso::Connection {
         &self.tx
     }
@@ -576,6 +585,17 @@ pub(crate) const STATEMENT_TABLES: [&str; 6] = [
     "rdf_quad_str",
     "rdf_quad_num",
 ];
+
+/// The pragma that sets whether a transaction's connection may change the
+/// database: only for a transaction begun to write. It is set once the
+/// transaction has begun, not before, so that a transaction still held,
+/// which keeps another from beginning, keeps its own setting too.
+pub(crate) fn query_only(writable: bool) -> &'static str {
+    match writable {
+        true => "PRAGMA query_only = 0",
+        false => "PRAGMA query_only = 1",
+    }
+}
 
 /// The name of the graph that a statement is in, unless it is in the
 /// default graph, which the default-graph marker stands for too.

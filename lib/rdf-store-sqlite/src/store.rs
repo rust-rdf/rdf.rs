@@ -1,6 +1,8 @@
 // This is free and unencumbered software released into the public domain.
 
-use super::{SCHEMA_SQL, SCHEMA_VERSION, SchemaVersion, SqliteError, SqliteTransaction};
+use super::{
+    SCHEMA_SQL, SCHEMA_VERSION, SchemaVersion, SqliteError, SqliteTransaction, query_only,
+};
 #[cfg(feature = "revisions")]
 use crate::{clock::Clock, revision};
 #[cfg(feature = "revisions")]
@@ -111,15 +113,23 @@ impl SqliteStore {
         })
     }
 
-    /// A transaction of this store's, on a transaction of its connection,
-    /// begun to write or only to read.
-    fn transaction(&self, tx: libsql::Transaction, writable: bool) -> SqliteTransaction {
-        SqliteTransaction {
+    /// Begins a transaction of this store's, on a transaction of its
+    /// connection, to write or only to read. Once it has begun, its
+    /// connection may change the database only if it is to write, as
+    /// [`query_only`] says; should that fail, the transaction is rolled back
+    /// as it is dropped.
+    async fn transaction(&self, writable: bool) -> Result<SqliteTransaction, SqliteError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        tx.execute(query_only(writable), ()).await?;
+        Ok(SqliteTransaction {
             tx,
             writable,
             #[cfg(feature = "revisions")]
             revision: revision::Revision::new(self.clock.clone()),
-        }
+        })
     }
 }
 
@@ -153,18 +163,10 @@ impl Store for SqliteStore {
     type Write = SqliteTransaction;
 
     async fn read(&mut self) -> Result<Self::Read, Self::Error> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .await?;
-        Ok(self.transaction(tx, false))
+        self.transaction(false).await
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .await?;
-        Ok(self.transaction(tx, true))
+        self.transaction(true).await
     }
 }

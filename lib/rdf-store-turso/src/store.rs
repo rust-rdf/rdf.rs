@@ -159,12 +159,12 @@ impl Store for TursoStore {
     type Write = TursoTransaction;
 
     async fn read(&mut self) -> Result<Self::Read, Self::Error> {
-        let tx = Tx::begin(&self.conn, &self.dropped).await?;
+        let tx = Tx::begin(&self.conn, &self.dropped, false).await?;
         Ok(self.transaction(tx, false))
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
-        let tx = Tx::begin(&self.conn, &self.dropped).await?;
+        let tx = Tx::begin(&self.conn, &self.dropped, true).await?;
         Ok(self.transaction(tx, true))
     }
 }
