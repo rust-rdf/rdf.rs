@@ -39,10 +39,9 @@ impl SqliteStore {
     /// written.
     pub async fn with_database(db: Database) -> Result<Self, SqliteError> {
         let conn = db.connect()?;
-        // As the Turso adapter does, enforce no foreign keys: the schema
-        // gives a literal without a datatype the datatype node 0, which no
-        // node has. libsql enforces foreign keys unless told not to.
-        conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
+        // Every row refers only to nodes that are there, a literal's
+        // datatype included.
+        conn.execute("PRAGMA foreign_keys = ON", ()).await?;
         let version: SchemaVersion = match conn
             .query(
                 "SELECT cast(c.val as integer) FROM rdf_config c WHERE c.key = 'schema' LIMIT 1",

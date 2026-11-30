@@ -45,6 +45,9 @@ impl TursoStore {
     /// written.
     pub async fn with_database(db: Database) -> Result<Self, TursoError> {
         let conn = db.connect()?;
+        // Every row refers only to nodes that are there, a literal's
+        // datatype included.
+        conn.execute("PRAGMA foreign_keys = ON", ()).await?;
         let version: SchemaVersion = match conn
             .query(
                 "SELECT cast(c.val as integer) FROM rdf_config c WHERE c.key = 'schema' LIMIT 1",

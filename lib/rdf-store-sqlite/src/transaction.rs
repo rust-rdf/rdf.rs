@@ -18,7 +18,9 @@ type Language = String; // TODO
 /// keeps its lexical form, even where it is not the canonical one. A typed
 /// value has no spelling of its own, so it is stored by its canonical
 /// lexical form, and read back as a typed literal of that form; a pattern
-/// that holds a typed value matches it so.
+/// that holds a typed value matches it so. A typed literal of `xsd:string`
+/// is the same RDF term as the plain string, and is held and read back as
+/// that.
 pub struct SqliteTransaction {
     pub(crate) tx: libsql::Transaction,
 }
@@ -67,34 +69,18 @@ impl WriteTransaction for SqliteTransaction {
         check(&statement)?;
         let s = self.intern_node(statement.subject()).await?;
         let p = self.intern_node(statement.predicate()).await?;
-        match statement.object() {
-            Iri(_) | BNode(_) => {
-                let o = self.intern_node(statement.object()).await?;
+        match stored_form(statement.object().clone()) {
+            o @ (Iri(_) | BNode(_)) => {
+                let o = self.intern_node(&o).await?;
                 self.insert_triple(s, p, o).await?;
             },
-            String(o_val) => {
-                self.insert_triple_str(s, p, None, None, o_val).await?;
+            o => {
+                let (o_dt, o_lang, o_val) = literal_row(&o)?;
+                let o_dt = self.intern_iri(&o_dt.iri_string()).await?;
+                self.insert_triple_str(s, p, o_dt, o_lang, o_val).await?;
             },
-            TaggedString(o_val, o_lang, _) => {
-                self.insert_triple_str(s, p, None, Some(o_lang.as_str()), o_val)
-                    .await?;
-            },
-            TypedValue(value) => {
-                let o_dt = self
-                    .intern_iri(value.r#type().iri_string().as_ref())
-                    .await?;
-                let o_val = value.to_string();
-                self.insert_triple_str(s, p, Some(o_dt), None, &o_val)
-                    .await?; // FIXME
-            },
-            TypedLiteral(o_val, o_dt) => {
-                let o_dt = self.intern_iri(o_dt.iri_string().as_ref()).await?;
-                self.insert_triple_str(s, p, Some(o_dt), None, o_val)
-                    .await?;
-            },
-            DefaultGraph => return Err(SqliteError::InvalidDefaultGraphTerm),
         }
-        Ok(()) // TODO
+        Ok(())
     }
 
     async fn remove(
@@ -124,19 +110,13 @@ impl WriteTransaction for SqliteTransaction {
                     )
                     .await?;
             },
-            String(o_val) => self.delete_triple_str(s, p, 0, "", &o_val).await?,
-            TaggedString(o_val, o_lang, _) => {
-                self.delete_triple_str(s, p, 0, &o_lang, &o_val).await?
-            },
-            TypedLiteral(o_val, o_dt) => {
-                let o_dt = self.find_node_id(0, &o_dt.iri_string()).await?;
-                let Some(o_dt) = o_dt else {
+            o => {
+                let (o_dt, o_lang, o_val) = literal_row(&o)?;
+                let Some(o_dt) = self.find_node_id(0, &o_dt.iri_string()).await? else {
                     return Ok(());
                 };
-                self.delete_triple_str(s, p, o_dt, "", &o_val).await?
+                self.delete_triple_str(s, p, o_dt, o_lang, o_val).await?
             },
-            TypedValue(_) => unreachable!("a typed value is held as a typed literal"),
-            DefaultGraph => return Err(SqliteError::InvalidDefaultGraphTerm),
         }
         Ok(())
     }
@@ -200,7 +180,7 @@ impl SqliteTransaction {
         &mut self,
         s: NodeId,
         p: NodeId,
-        o_dt: Option<NodeId>,
+        o_dt: NodeId,
         o_val: &str,
     ) -> Result<bool, SqliteError> {
         self.tx
@@ -209,7 +189,7 @@ impl SqliteTransaction {
                 INSERT INTO rdf_triple_num (s, p, o_dt, o_val) VALUES (?, ?, ?, ?)
                   ON CONFLICT DO NOTHING
                 "#,
-                (s, p, o_dt.unwrap_or(0), o_val),
+                (s, p, o_dt, o_val),
             )
             .await
             .map(|count| count > 0)
@@ -220,8 +200,8 @@ impl SqliteTransaction {
         &mut self,
         s: NodeId,
         p: NodeId,
-        o_dt: Option<NodeId>,
-        o_lang: Option<&str>,
+        o_dt: NodeId,
+        o_lang: &str,
         o_val: &str,
     ) -> Result<bool, SqliteError> {
         self.tx
@@ -230,7 +210,7 @@ impl SqliteTransaction {
                 INSERT INTO rdf_triple_str (s, p, o_dt, o_lang, o_val) VALUES (?, ?, ?, ?, ?)
                   ON CONFLICT DO NOTHING
                 "#,
-                (s, p, o_dt.unwrap_or(0), o_lang.unwrap_or(""), o_val),
+                (s, p, o_dt, o_lang, o_val),
             )
             .await
             .map(|count| count > 0)
@@ -359,7 +339,7 @@ impl SqliteTransaction {
             let mut rows = self.tx.query(r#"
                 SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt, nullif(t.o_lang, ''), t.o_val
                   FROM rdf_triple_str t
-                  LEFT JOIN rdf_node nd ON t.o_dt = nd.id
+                  JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
             "#, ()).await?; // TODO: use the pattern
@@ -367,15 +347,10 @@ impl SqliteTransaction {
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
                 let p = HeapTerm::iri(row.get::<String>(2)?);
-                let o_dt = row.get::<Option<String>>(3)?.map(Datatype::from_iri);
+                let o_dt = Datatype::from_iri(row.get::<String>(3)?);
                 let o_lang = row.get::<Option<Language>>(4)?;
                 let o_val = row.get::<String>(5)?;
-                // As it was written: its spelling is kept, not parsed away.
-                let o = match (o_dt, o_lang) {
-                    (Some(o_dt), _) => HeapTerm::TypedLiteral(o_val, o_dt),
-                    (None, Some(o_lang)) => HeapTerm::TaggedString(o_val, o_lang, None),
-                    (None, None) => HeapTerm::String(o_val),
-                };
+                let o = literal(o_dt, o_lang, o_val);
                 let g: Option<HeapTerm> = None;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
                     yield Ok(HeapQuad::new(s, p, o, None));
@@ -392,7 +367,7 @@ impl SqliteTransaction {
             let mut rows = self.tx.query(r#"
                 SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt, t.o_val
                   FROM rdf_triple_num t
-                  LEFT JOIN rdf_node nd ON t.o_dt = nd.id
+                  JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
             "#, ()).await?; // TODO: use the pattern
@@ -450,14 +425,43 @@ fn check(statement: &HeapQuad) -> Result<(), SqliteError> {
 }
 
 /// A term in the form that the store holds it in. A typed value is held as
-/// a typed literal of its canonical lexical form; every other term, as it
-/// is.
+/// a typed literal of its canonical lexical form, and a typed literal of
+/// `xsd:string` as the plain string that it is; every other term, as it is.
 fn stored_form(term: HeapTerm) -> HeapTerm {
     match term {
         HeapTerm::TypedValue(value) => {
             let datatype = Datatype::from_iri(value.r#type().iri_string());
-            HeapTerm::TypedLiteral(value.to_string(), datatype)
+            stored_form(HeapTerm::TypedLiteral(value.to_string(), datatype))
         },
+        HeapTerm::TypedLiteral(value, Datatype::Xsd(xsd::STRING)) => HeapTerm::String(value),
         term => term,
+    }
+}
+
+/// The datatype, language tag, and lexical form that the store holds a
+/// literal by, in its stored form. Every literal has a datatype: a plain
+/// string, `xsd:string`, and a language string, `rdf:langString`. Without a
+/// language tag, the tag is empty.
+fn literal_row(term: &HeapTerm) -> Result<(Datatype, &str, &str), SqliteError> {
+    Ok(match term {
+        HeapTerm::String(value) => (Datatype::Xsd(xsd::STRING), "", value),
+        HeapTerm::TaggedString(value, language, _) => {
+            (Datatype::RdfLangString, language.as_str(), value)
+        },
+        HeapTerm::TypedLiteral(value, datatype) => (datatype.clone(), "", value),
+        HeapTerm::TypedValue(_) => unreachable!("a typed value is held as a typed literal"),
+        HeapTerm::Iri(_) | HeapTerm::BNode(_) => unreachable!("a node is no literal"),
+        HeapTerm::DefaultGraph => return Err(SqliteError::InvalidDefaultGraphTerm),
+    })
+}
+
+/// The literal that a row holds, as it was written: its spelling is kept,
+/// not parsed away. A plain string and a language string come back as
+/// such, and every other literal as a typed literal.
+fn literal(datatype: Datatype, language: Option<Language>, value: String) -> HeapTerm {
+    match (datatype, language) {
+        (Datatype::Xsd(xsd::STRING), None) => HeapTerm::String(value),
+        (Datatype::RdfLangString, Some(language)) => HeapTerm::TaggedString(value, language, None),
+        (datatype, _) => HeapTerm::TypedLiteral(value, datatype),
     }
 }

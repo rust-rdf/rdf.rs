@@ -123,7 +123,6 @@ async fn literals_come_back_as_they_were_spelled() {
     let quad = |o| HeapQuad::new(HeapTerm::iri("urn:s"), HeapTerm::iri("urn:p"), o, None);
     let literals = [
         HeapTerm::string("a"),
-        HeapTerm::typed_literal("a", xsd::STRING),
         HeapTerm::tagged_string("a", "en"),
         // Spellings that are not canonical, which parsing would lose.
         HeapTerm::typed_literal("01", xsd::INTEGER),
@@ -144,6 +143,19 @@ async fn literals_come_back_as_they_were_spelled() {
     let mut expected: Vec<_> = literals.iter().cloned().map(quad).collect();
     expected.sort();
     assert_eq!(found, expected);
+
+    // A typed literal of `xsd:string` is the same RDF term as the plain
+    // string, so it is held, found, and given back as that.
+    let same = quad(HeapTerm::typed_literal("a", xsd::STRING));
+    tx.insert(same.clone()).await.unwrap();
+    assert_eq!(tx.count(HeapQuadPattern::default()).await.unwrap(), 6);
+    assert_eq!(
+        tx.r#match(same.to_quad_pattern())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+        vec![quad(HeapTerm::string("a"))]
+    );
 
     // A typed value is held by its canonical spelling, and found by it.
     let value = quad(HeapTerm::typed_value(42i64));
@@ -324,4 +336,49 @@ async fn making_its_tables_drops_nothing_that_is_there() {
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get::<String>(0).unwrap(), "urn:kept");
+}
+
+#[tokio::test]
+async fn every_literal_refers_to_its_datatype() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let path = path.to_str().unwrap();
+    let db = turso::Builder::new_local(path).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    for literal in [
+        HeapTerm::string("a"),
+        HeapTerm::tagged_string("a", "en"),
+        HeapTerm::typed_literal("1", xsd::INTEGER),
+    ] {
+        let quad = HeapQuad::new(
+            HeapTerm::iri("urn:s"),
+            HeapTerm::iri("urn:p"),
+            literal,
+            None,
+        );
+        tx.insert(quad).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let mut rows = conn
+        .query(
+            "SELECT d.val FROM rdf_triple_str t JOIN rdf_node d ON t.o_dt = d.id ORDER BY d.val",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut datatypes = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        datatypes.push(row.get::<String>(0).unwrap());
+    }
+    assert_eq!(
+        datatypes,
+        [
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+            "http://www.w3.org/2001/XMLSchema#integer",
+            "http://www.w3.org/2001/XMLSchema#string",
+        ]
+    );
 }
