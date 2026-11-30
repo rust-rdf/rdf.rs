@@ -4,11 +4,18 @@ use super::{NodeId, TursoError};
 use alloc::string::{String, ToString};
 use async_stream::stream;
 use futures::{Stream, stream::select};
-use rdf_model::{Datatype, HeapQuad, HeapQuadPattern, HeapTerm, StatementPattern};
+use rdf_model::{Datatype, HeapQuad, HeapQuadPattern, HeapTerm, QuadPattern, StatementPattern};
 use rdf_store::{ReadTransaction, WriteTransaction};
 
 type Language = String; // TODO
 
+/// A transaction on a [`TursoStore`](crate::TursoStore).
+///
+/// A literal is stored as it is spelled, and read back so: a typed literal
+/// keeps its lexical form, even where it is not the canonical one. A typed
+/// value has no spelling of its own, so it is stored by its canonical
+/// lexical form, and read back as a typed literal of that form; a pattern
+/// that holds a typed value matches it so.
 #[derive(Debug)]
 pub struct TursoTransaction<'conn> {
     pub(crate) tx: turso::transaction::Transaction<'conn>,
@@ -96,7 +103,9 @@ impl<'conn> ReadTransaction for TursoTransaction<'conn> {
         &self,
         pattern: impl Into<Self::StatementPattern>,
     ) -> impl Stream<Item = Result<Self::Statement, Self::Error>> {
-        let pattern = pattern.into();
+        // A typed value is held by its lexical form, so it is matched by it.
+        let (s, p, o, g) = pattern.into().into_inner();
+        let pattern = QuadPattern::new(s, p, o.map(stored_form), g);
         let stream1 = self.match_triples(pattern.clone());
         let stream2 = self.match_triples_str(pattern.clone());
         let stream3 = self.match_triples_num(pattern.clone());
@@ -249,7 +258,12 @@ impl<'conn> TursoTransaction<'conn> {
                 let o_dt = row.get::<Option<String>>(3)?.map(Datatype::from_iri);
                 let o_lang = row.get::<Option<Language>>(4)?;
                 let o_val = row.get::<String>(5)?;
-                let o = HeapTerm::from((o_val, o_dt, o_lang));
+                // As it was written: its spelling is kept, not parsed away.
+                let o = match (o_dt, o_lang) {
+                    (Some(o_dt), _) => HeapTerm::TypedLiteral(o_val, o_dt),
+                    (None, Some(o_lang)) => HeapTerm::TaggedString(o_val, o_lang, None),
+                    (None, None) => HeapTerm::String(o_val),
+                };
                 let g: Option<HeapTerm> = None;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
                     yield Ok(HeapQuad::new(s, p, o, None));
@@ -320,5 +334,18 @@ fn check(statement: &HeapQuad) -> Result<(), TursoError> {
         DefaultGraph => Err(TursoError::InvalidDefaultGraphTerm),
         TaggedString(_, _, Some(_)) => Err(TursoError::UnsupportedBaseDirection),
         _ => Ok(()),
+    }
+}
+
+/// A term in the form that the store holds it in. A typed value is held as
+/// a typed literal of its canonical lexical form; every other term, as it
+/// is.
+fn stored_form(term: HeapTerm) -> HeapTerm {
+    match term {
+        HeapTerm::TypedValue(value) => {
+            let datatype = Datatype::from_iri(value.r#type().iri_string());
+            HeapTerm::TypedLiteral(value.to_string(), datatype)
+        },
+        term => term,
     }
 }
