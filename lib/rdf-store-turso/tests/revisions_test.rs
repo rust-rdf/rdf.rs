@@ -4,7 +4,9 @@
 
 use futures::TryStreamExt;
 use rdf_model::{HeapQuad, HeapQuadPattern, HeapTerm};
-use rdf_store_turso::{ReadTransaction, Store, TursoError, TursoStore, WriteTransaction};
+use rdf_store_turso::{
+    NodeColumn, ReadTransaction, Store, TursoError, TursoStore, WriteTransaction,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A new database, and a connection of its own to it, to look at its rows.
@@ -89,6 +91,32 @@ async fn interned(conn: &turso::Connection, val: &str) -> bool {
     let sql = "SELECT 1 FROM rdf_node WHERE val = ?1";
     let mut rows = conn.query(sql, [val]).await.unwrap();
     rows.next().await.unwrap().is_some()
+}
+
+/// The graphs of the rows of named graphs' statements whose objects are
+/// strings, in order, by their nodes' values.
+async fn graphs(conn: &turso::Connection) -> Vec<String> {
+    let sql = "SELECT n.val FROM rdf_quad_str t
+                 JOIN rdf_node n ON n.id = t.g ORDER BY n.val";
+    let mut rows = conn.query(sql, ()).await.unwrap();
+    let mut found = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        found.push(row.get(0).unwrap());
+    }
+    found
+}
+
+/// Expunges, in a transaction of its own, and gives the revision that did.
+async fn expunge(
+    store: &mut TursoStore,
+    graph: Option<&HeapTerm>,
+    upto: i64,
+    roots: &[NodeColumn<'_>],
+) -> i64 {
+    let mut tx = store.write().await.unwrap();
+    let revision = tx.expunge(graph, upto, roots).await.unwrap();
+    tx.commit().await.unwrap();
+    revision
 }
 
 /// The milliseconds since the store's epoch, 2026-01-01.
@@ -323,6 +351,156 @@ async fn only_a_node_can_be_an_origin() {
     assert!(matches!(literal, Err(TursoError::InvalidLiteralTerm)));
     let marker = tx.set_origin(HeapTerm::DefaultGraph).await;
     assert!(matches!(marker, Err(TursoError::InvalidDefaultGraphTerm)));
+}
+
+#[tokio::test]
+async fn expunging_erases_the_rows_removed_up_to_a_time() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let (a, b, c) = (statement("a"), statement("b"), statement("c"));
+    insert(&mut store, &a).await;
+    remove(&mut store, &a).await;
+    insert(&mut store, &b).await;
+    remove(&mut store, &b).await;
+    insert(&mut store, &c).await;
+
+    // Up to the time of the revision that removed `a`.
+    let upto = revisions(&conn).await[1].1;
+    assert_eq!(expunge(&mut store, None, upto, &[]).await, 6);
+    assert_eq!(
+        rows(&conn, "rdf_triple_str").await,
+        [(3, Some(4)), (5, None)]
+    );
+
+    // Up to the end of time, which leaves what holds.
+    expunge(&mut store, None, i64::MAX, &[]).await;
+    assert_eq!(rows(&conn, "rdf_triple_str").await, [(5, None)]);
+    assert_eq!(holding(&mut store).await, [c]);
+}
+
+#[tokio::test]
+async fn expunging_a_graph_leaves_the_others() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let a = statement("a");
+    let statements = [
+        a.clone(),
+        a.clone().with_context(HeapTerm::iri("urn:g")),
+        a.clone().with_context(HeapTerm::iri("urn:h")),
+    ];
+    let mut tx = store.write().await.unwrap();
+    for statement in &statements {
+        tx.insert(statement.clone()).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    for statement in &statements {
+        tx.remove(statement.clone()).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // A graph that the store has never held has nothing to expunge.
+    expunge(&mut store, Some(&HeapTerm::iri("urn:none")), i64::MAX, &[]).await;
+    assert_eq!(graphs(&conn).await, ["urn:g", "urn:h"]);
+    assert_eq!(rows(&conn, "rdf_triple_str").await.len(), 1);
+
+    expunge(&mut store, Some(&HeapTerm::iri("urn:g")), i64::MAX, &[]).await;
+    assert_eq!(graphs(&conn).await, ["urn:h"]);
+    assert_eq!(rows(&conn, "rdf_triple_str").await.len(), 1);
+
+    expunge(&mut store, Some(&HeapTerm::DefaultGraph), i64::MAX, &[]).await;
+    assert_eq!(graphs(&conn).await, ["urn:h"]);
+    assert!(rows(&conn, "rdf_triple_str").await.is_empty());
+}
+
+#[tokio::test]
+async fn expunging_erases_the_nodes_that_nothing_refers_to_any_longer() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let iri = |value: &str| HeapTerm::iri(value);
+    let gone = HeapQuad::new(iri("urn:s"), iri("urn:gone"), iri("urn:o"), None);
+    let mut tx = store.write().await.unwrap();
+    tx.set_origin(iri("urn:origin")).await.unwrap();
+    tx.insert(gone.clone()).await.unwrap();
+    tx.insert(statement("a")).await.unwrap();
+    tx.commit().await.unwrap();
+    remove(&mut store, &gone).await;
+
+    expunge(&mut store, None, i64::MAX, &[]).await;
+    assert!(!interned(&conn, "urn:gone").await);
+    assert!(!interned(&conn, "urn:o").await);
+    // A statement that holds still refers to these, and a revision to its
+    // origin.
+    for val in ["urn:s", "urn:p", "urn:origin"] {
+        assert!(interned(&conn, val).await, "{val}");
+    }
+}
+
+#[tokio::test]
+async fn expunging_keeps_the_nodes_that_an_application_holds() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let iri = |value: &str| HeapTerm::iri(value);
+    let statements =
+        ["urn:held", "urn:gone"].map(|o| HeapQuad::new(iri("urn:s"), iri("urn:p"), iri(o), None));
+    let mut tx = store.write().await.unwrap();
+    for statement in &statements {
+        tx.insert(statement.clone()).await.unwrap();
+    }
+    // The application's own table refers to one of the nodes, and has a
+    // row that refers to none.
+    for sql in [
+        "CREATE TABLE app_device (node integer REFERENCES rdf_node(id))",
+        "INSERT INTO app_device (node)
+           SELECT id FROM rdf_node WHERE val = 'urn:held'",
+        "INSERT INTO app_device (node) VALUES (NULL)",
+    ] {
+        tx.connection().execute(sql, ()).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    tx.clear().await.unwrap();
+    tx.commit().await.unwrap();
+
+    let roots = [NodeColumn::new("app_device", "node")];
+    expunge(&mut store, None, i64::MAX, &roots).await;
+    assert!(interned(&conn, "urn:held").await);
+    assert!(!interned(&conn, "urn:gone").await);
+}
+
+#[tokio::test]
+async fn an_expunge_is_a_revision_even_if_it_erases_nothing() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    tx.set_origin(HeapTerm::iri("urn:origin")).await.unwrap();
+    assert_eq!(tx.expunge(None, i64::MAX, &[]).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    assert_eq!(origins(&conn).await, [Some("urn:origin".into())]);
+}
+
+#[tokio::test]
+async fn an_expunge_erases_what_its_own_revision_removed() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let a = statement("a");
+    insert(&mut store, &a).await;
+
+    let mut tx = store.write().await.unwrap();
+    tx.remove(a.clone()).await.unwrap();
+    assert_eq!(tx.expunge(None, i64::MAX, &[]).await.unwrap(), 2);
+    tx.commit().await.unwrap();
+    assert!(rows(&conn, "rdf_triple_str").await.is_empty());
+    assert_eq!(revisions(&conn).await.len(), 2);
+}
+
+#[tokio::test]
+async fn only_a_graph_can_be_expunged() {
+    let (_directory, db, _conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    let literal = tx.expunge(Some(&HeapTerm::string("g")), 0, &[]).await;
+    assert!(matches!(literal, Err(TursoError::InvalidLiteralTerm)));
 }
 
 #[tokio::test]

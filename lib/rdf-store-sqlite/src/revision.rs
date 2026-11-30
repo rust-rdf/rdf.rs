@@ -13,7 +13,7 @@
 //! A change that is undone within its revision leaves no trace: a row that
 //! the revision added and then removed is deleted, and one that it closed
 //! and then added again is opened again. A revision whose changes were all
-//! undone is deleted as it commits.
+//! undone is deleted as it commits, unless it expunged.
 //!
 //! A revision's origin says who made it, as a node. It has none unless its
 //! transaction names one.
@@ -36,6 +36,9 @@ pub(crate) struct Revision {
     added: u64,
     /// How many rows the revision has closed.
     closed: u64,
+    /// Whether the revision is kept as it commits, whatever its rows: one
+    /// that expunges is.
+    kept: bool,
 }
 
 impl Revision {
@@ -46,6 +49,7 @@ impl Revision {
             origin: None,
             added: 0,
             closed: 0,
+            kept: false,
         }
     }
 }
@@ -168,15 +172,28 @@ impl SqliteTransaction {
     }
 
     /// Does what is left to do before the transaction commits: deletes its
-    /// revision if no row refers to it, as its changes were all undone.
+    /// revision if no row refers to it, as its changes were all undone,
+    /// unless the revision is to be kept.
     pub(crate) async fn finish(&mut self) -> Result<(), SqliteError> {
         if let Some(revision) = self.revision.id
+            && !self.revision.kept
             && self.revision.added + self.revision.closed == 0
         {
             let sql = "DELETE FROM rdf_revision WHERE id = ?1";
             self.tx.execute(sql, [revision]).await?;
         }
         Ok(())
+    }
+
+    /// This transaction's revision, made now if the transaction has made
+    /// none yet, and kept as it commits, whether or not a row refers to it.
+    pub(crate) async fn kept_revision(&mut self) -> Result<i64, SqliteError> {
+        let revision = match self.revision.id {
+            Some(revision) => revision,
+            None => self.new_revision().await?,
+        };
+        self.revision.kept = true;
+        Ok(revision)
     }
 
     /// Makes this transaction's revision, stamped by the store's clock, of

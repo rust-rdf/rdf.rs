@@ -294,7 +294,7 @@ impl TursoTransaction {
     }
 
     /// The id of a node, if the store has interned it.
-    async fn find_node(&self, term: &HeapTerm) -> Result<Option<NodeId>, TursoError> {
+    pub(crate) async fn find_node(&self, term: &HeapTerm) -> Result<Option<NodeId>, TursoError> {
         match term {
             HeapTerm::Iri(val) => self.find_node_id(0, val).await,
             HeapTerm::BNode(val) => self.find_node_id(1, val).await,

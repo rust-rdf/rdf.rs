@@ -39,6 +39,11 @@ mod clock;
 mod error;
 pub use error::*;
 
+#[cfg(feature = "revisions")]
+mod expunge;
+#[cfg(feature = "revisions")]
+pub use expunge::*;
+
 mod number;
 
 #[cfg(feature = "revisions")]

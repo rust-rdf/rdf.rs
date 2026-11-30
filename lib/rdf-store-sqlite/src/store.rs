@@ -24,7 +24,9 @@ use rdf_store::Store;
 /// revision that added it and the one that removed it, if any: a removed
 /// statement's row is kept, so the store holds its history, and reads see
 /// only the statements that hold. A revision may also have an origin, who
-/// made it, which its transaction names with `set_origin`.
+/// made it, which its transaction names with `set_origin`. A removed
+/// statement's rows go for good only once a transaction expunges them,
+/// with `expunge`.
 #[allow(unused)]
 #[derive(Debug)]
 pub struct SqliteStore {
