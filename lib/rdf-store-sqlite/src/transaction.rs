@@ -9,12 +9,18 @@ use rdf_store::{ReadTransaction, WriteTransaction};
 
 type Language = String; // TODO
 
-#[derive(Debug)]
-pub struct SqliteTransaction<'conn> {
-    pub(crate) tx: turso::transaction::Transaction<'conn>,
+pub struct SqliteTransaction {
+    pub(crate) tx: libsql::Transaction,
 }
 
-impl<'conn> WriteTransaction for SqliteTransaction<'conn> {
+// A libsql transaction has no `Debug` of its own to show.
+impl core::fmt::Debug for SqliteTransaction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SqliteTransaction").finish_non_exhaustive()
+    }
+}
+
+impl WriteTransaction for SqliteTransaction {
     type Error = SqliteError;
     type Term = HeapTerm; // TODO
     type Statement = HeapQuad; // TODO
@@ -88,7 +94,7 @@ impl<'conn> WriteTransaction for SqliteTransaction<'conn> {
     }
 }
 
-impl<'conn> ReadTransaction for SqliteTransaction<'conn> {
+impl ReadTransaction for SqliteTransaction {
     type Error = SqliteError;
     type Term = HeapTerm; // TODO
     type Statement = HeapQuad; // TODO
@@ -106,7 +112,7 @@ impl<'conn> ReadTransaction for SqliteTransaction<'conn> {
     }
 }
 
-impl<'conn> SqliteTransaction<'conn> {
+impl SqliteTransaction {
     async fn insert_triple(
         &mut self,
         s: NodeId,

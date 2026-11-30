@@ -17,7 +17,7 @@ pub enum SqliteError {
     ReadOnly,
 
     #[error("server returned: {0}")]
-    Server(#[from] turso::Error),
+    Server(#[from] libsql::Error),
 
     #[error("other error")]
     Other,

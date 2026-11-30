@@ -26,17 +26,17 @@ import = "rdf_store_sqlite::{SqliteStore, SqliteTransaction}"
 default = ["all", "std"]
 all = []
 alloc = ["rdf-model/alloc", "rdf-store/alloc"]
-std = ["alloc", "rdf-model/std", "rdf-store/std", "futures/std", "dep:async-stream", "dep:turso"]
+std = ["alloc", "rdf-model/std", "rdf-store/std", "futures/std", "dep:async-stream", "dep:libsql"]
 unstable = []
 
 [dependencies]
 aquamarine.workspace = true
 async-stream = { workspace = true, optional = true }
 futures.workspace = true
+libsql = { version = "0.10", default-features = false, features = ["core"], optional = true }
 rdf-model.workspace = true
 rdf-store.workspace = true
 thiserror.workspace = true
-turso = { version = "0.6", default-features = false, optional = true }
 xsd.workspace = true
 
 [dev-dependencies]

@@ -2,10 +2,11 @@
 
 use super::{SCHEMA_SQL, SCHEMA_VERSION, SchemaVersion, SqliteError, SqliteTransaction};
 use alloc::{boxed::Box, string::ToString};
+use libsql::{Builder, Connection, Database, TransactionBehavior};
 use rdf_store::Store;
-use turso::{Builder, Connection, Database, transaction::TransactionBehavior};
 
-/// A SQLite-backed store, currently limited to the default graph.
+/// A SQLite-backed store, through libsql, currently limited to the default
+/// graph.
 /// Named-graph insertion returns [`SqliteError::UnsupportedNamedGraph`] rather
 /// than discarding the graph name. The default-graph singleton is accepted as
 /// an alias for a quad's `None` context.
@@ -23,11 +24,12 @@ impl SqliteStore {
     }
 
     pub async fn open(path: impl AsRef<str>) -> Result<Self, SqliteError> {
-        let db = Builder::new_local(path.as_ref())
-            .experimental_without_rowid(true)
-            .build()
-            .await?;
+        let db = Builder::new_local(path.as_ref()).build().await?;
         let conn = db.connect()?;
+        // As the Turso adapter does, enforce no foreign keys: the schema
+        // gives a literal without a datatype the datatype node 0, which no
+        // node has. libsql enforces foreign keys unless told not to.
+        conn.execute("PRAGMA foreign_keys = OFF", ()).await?;
         let version: SchemaVersion = match conn
             .query(
                 "SELECT cast(c.val as integer) FROM rdf_config c WHERE c.key = 'schema' LIMIT 1",
@@ -58,12 +60,12 @@ impl SqliteStore {
 
 /// # Cancel safety
 ///
-/// - `read` / `write` (begin): these start a `turso::transaction::Transaction` and
+/// - `read` / `write` (begin): these start a `libsql::Transaction` and
 ///   return a `SqliteTransaction`. The begin future awaits the underlying driver
-///   and should clean up if dropped, but the concrete `turso` behavior governs
+///   and should clean up if dropped, but the concrete `libsql` behavior governs
 ///   whether partially-started transactions can leak resources.
 /// - Mutating methods (`insert`, `remove`, etc.): use the transaction handle
-///   and execute SQL statements via the `turso` transaction API. Cancelling a
+///   and execute SQL statements via the `libsql` transaction API. Cancelling a
 ///   single statement's future will not automatically roll back the whole
 ///   transaction — the caller must explicitly call `rollback` or drop the
 ///   transaction without committing.
@@ -74,22 +76,22 @@ impl SqliteStore {
 ///   completion if they require determinism.
 impl Store for SqliteStore {
     type Error = SqliteError;
-    type Read = SqliteTransaction<'static>;
-    type Write = SqliteTransaction<'static>;
+    type Read = SqliteTransaction;
+    type Write = SqliteTransaction;
 
     async fn read(&mut self) -> Result<Self::Read, Self::Error> {
-        let conn: &'static Connection = Box::leak(Box::new(self.conn.clone())); // obtain 'static lifetime
-        let tx =
-            turso::transaction::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
-                .await?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
         Ok(SqliteTransaction { tx })
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
-        let conn: &'static Connection = Box::leak(Box::new(self.conn.clone())); // obtain 'static lifetime
-        let tx =
-            turso::transaction::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
-                .await?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
         Ok(SqliteTransaction { tx })
     }
 }
