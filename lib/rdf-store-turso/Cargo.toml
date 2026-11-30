@@ -38,7 +38,7 @@ futures.workspace = true
 rdf-model.workspace = true
 rdf-store.workspace = true
 thiserror.workspace = true
-turso = { version = "0.6", default-features = false, optional = true }
+turso = { version = "0.8.4", default-features = false, optional = true }
 xsd.workspace = true
 
 [dev-dependencies]
