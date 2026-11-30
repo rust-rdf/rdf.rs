@@ -81,8 +81,6 @@ async fn blank_nodes_keep_their_kind_and_identifier() {
 
 #[tokio::test]
 async fn statements_that_cannot_be_held_as_given_are_refused() {
-    use rdf_model::BaseDirection;
-
     let mut store = TursoStore::new().await.unwrap();
     let mut tx = store.write().await.unwrap();
     let quad = |s, p, o| HeapQuad::new(s, p, o, None);
@@ -104,12 +102,6 @@ async fn statements_that_cannot_be_held_as_given_are_refused() {
         tx.insert(marker_subject).await,
         Err(TursoError::InvalidDefaultGraphTerm)
     ));
-    let directional = HeapTerm::tagged_string_with_dir("o", "ar", BaseDirection::Rtl);
-    assert!(matches!(
-        tx.insert(quad(iri("urn:s"), iri("urn:p"), directional))
-            .await,
-        Err(TursoError::UnsupportedBaseDirection)
-    ));
 
     // Nothing was stored, nor did anything panic.
     assert!(tx.is_empty().await.unwrap());
@@ -124,6 +116,9 @@ async fn literals_come_back_as_they_were_spelled() {
     let literals = [
         HeapTerm::string("a"),
         HeapTerm::tagged_string("a", "en"),
+        // RDF 1.2's base direction, which tells these apart.
+        HeapTerm::tagged_string_with_dir("a", "en", rdf_model::BaseDirection::Ltr),
+        HeapTerm::tagged_string_with_dir("a", "en", rdf_model::BaseDirection::Rtl),
         // Spellings that are not canonical, which parsing would lose.
         HeapTerm::typed_literal("01", xsd::INTEGER),
         HeapTerm::typed_literal("2026-01-02+00:00", xsd::DATE),
@@ -148,7 +143,7 @@ async fn literals_come_back_as_they_were_spelled() {
     // string, so it is held, found, and given back as that.
     let same = quad(HeapTerm::typed_literal("a", xsd::STRING));
     tx.insert(same.clone()).await.unwrap();
-    assert_eq!(tx.count(HeapQuadPattern::default()).await.unwrap(), 6);
+    assert_eq!(tx.count(HeapQuadPattern::default()).await.unwrap(), 8);
     assert_eq!(
         tx.r#match(same.to_quad_pattern())
             .try_collect::<Vec<_>>()

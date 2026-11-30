@@ -40,8 +40,10 @@ CREATE TABLE IF NOT EXISTS "rdf_triple_str" (
     "p" integer NOT NULL REFERENCES "rdf_node"("id"),
     "o_dt" integer NOT NULL REFERENCES "rdf_node"("id"),
     "o_lang" text NOT NULL DEFAULT '',
+    "o_dir" integer NOT NULL DEFAULT 0, -- 0: none, 1: ltr, 2: rtl
     "o_val" text NOT NULL,
-    PRIMARY KEY ("s", "p", "o_dt", "o_lang", "o_val")
+    PRIMARY KEY ("s", "p", "o_dt", "o_lang", "o_dir", "o_val"),
+    CHECK ("o_dir" IN (0, 1, 2))
 ); -- WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS "rdf_quad" (

@@ -21,13 +21,13 @@ pub enum TursoError {
     #[error("a predicate must be an IRI")]
     InvalidPredicateTerm,
 
-    /// This backend does not store the base direction of a language string.
-    #[error("Turso storage of a language string's base direction is not implemented")]
-    UnsupportedBaseDirection,
-
     /// The store holds a node of a kind that this version does not know.
     #[error("unknown node kind in the store: {0}")]
     UnknownNodeKind(i64),
+
+    /// The store holds a base direction that this version does not know.
+    #[error("unknown base direction in the store: {0}")]
+    UnknownBaseDirection(i64),
 
     #[error("read-only transaction")]
     ReadOnly,

@@ -12,7 +12,9 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use futures::{Stream, TryStreamExt, stream::select};
-use rdf_model::{Datatype, HeapQuad, HeapQuadPattern, HeapTerm, QuadPattern, StatementPattern};
+use rdf_model::{
+    BaseDirection, Datatype, HeapQuad, HeapQuadPattern, HeapTerm, QuadPattern, StatementPattern,
+};
 use rdf_store::{ReadTransaction, WriteTransaction};
 
 type Language = String; // TODO
@@ -136,9 +138,10 @@ impl WriteTransaction for TursoTransaction {
                 self.insert_triple(s, p, o).await?;
             },
             o => {
-                let (o_dt, o_lang, o_val) = literal_row(&o)?;
+                let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
                 let o_dt = self.intern_iri(&o_dt.iri_string()).await?;
-                self.insert_triple_str(s, p, o_dt, o_lang, o_val).await?;
+                self.insert_triple_str(s, p, o_dt, o_lang, o_dir, o_val)
+                    .await?;
             },
         }
         Ok(())
@@ -172,11 +175,12 @@ impl WriteTransaction for TursoTransaction {
                     .await?;
             },
             o => {
-                let (o_dt, o_lang, o_val) = literal_row(&o)?;
+                let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
                 let Some(o_dt) = self.find_node_id(0, &o_dt.iri_string()).await? else {
                     return Ok(());
                 };
-                self.delete_triple_str(s, p, o_dt, o_lang, o_val).await?
+                self.delete_triple_str(s, p, o_dt, o_lang, o_dir, o_val)
+                    .await?
             },
         }
         Ok(())
@@ -258,15 +262,17 @@ impl TursoTransaction {
         p: NodeId,
         o_dt: NodeId,
         o_lang: &str,
+        o_dir: i64,
         o_val: &str,
     ) -> Result<bool, TursoError> {
         self.tx
             .execute(
                 r#"
-                INSERT INTO rdf_triple_str (s, p, o_dt, o_lang, o_val) VALUES (?, ?, ?, ?, ?)
+                INSERT INTO rdf_triple_str (s, p, o_dt, o_lang, o_dir, o_val)
+                  VALUES (?, ?, ?, ?, ?, ?)
                   ON CONFLICT DO NOTHING
                 "#,
-                (s, p, o_dt, o_lang, o_val),
+                (s, p, o_dt, o_lang, o_dir, o_val),
             )
             .await
             .map(|count| count > 0)
@@ -279,15 +285,17 @@ impl TursoTransaction {
         p: NodeId,
         o_dt: NodeId,
         o_lang: &str,
+        o_dir: i64,
         o_val: &str,
     ) -> Result<(), TursoError> {
         self.tx
             .execute(
                 r#"
                 DELETE FROM rdf_triple_str
-                  WHERE s = ? AND p = ? AND o_dt = ? AND o_lang = ? AND o_val = ?
+                  WHERE s = ? AND p = ? AND o_dt = ? AND o_lang = ? AND o_dir = ?
+                    AND o_val = ?
                 "#,
-                (s, p, o_dt, o_lang, o_val),
+                (s, p, o_dt, o_lang, o_dir, o_val),
             )
             .await?;
         Ok(())
@@ -393,7 +401,8 @@ impl TursoTransaction {
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt, nullif(t.o_lang, ''), t.o_val
+                SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt,
+                       nullif(t.o_lang, ''), t.o_dir, t.o_val
                   FROM rdf_triple_str t
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
@@ -405,8 +414,9 @@ impl TursoTransaction {
                 let p = HeapTerm::iri(row.get::<String>(2)?);
                 let o_dt = Datatype::from_iri(row.get::<String>(3)?);
                 let o_lang = row.get::<Option<Language>>(4)?;
-                let o_val = row.get::<String>(5)?;
-                let o = literal(o_dt, o_lang, o_val);
+                let o_dir = row.get::<i64>(5)?;
+                let o_val = row.get::<String>(6)?;
+                let o = literal(o_dt, o_lang, o_dir, o_val)?;
                 let g: Option<HeapTerm> = None;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
                     yield Ok(HeapQuad::new(s, p, o, None));
@@ -454,10 +464,8 @@ fn node(kind: i64, value: String) -> Result<HeapTerm, TursoError> {
 }
 
 /// Refuses, before anything is written, a statement that the store cannot
-/// hold as it was given: one in a named graph, one whose subject is a
-/// literal or whose predicate is not an IRI, and one whose object is a
-/// language string with a base direction, which the store has nowhere to
-/// keep.
+/// hold as it was given: one in a named graph, and one whose subject is a
+/// literal or whose predicate is not an IRI.
 fn check(statement: &HeapQuad) -> Result<(), TursoError> {
     use HeapTerm::*;
     if statement.context().is_some() {
@@ -475,7 +483,6 @@ fn check(statement: &HeapQuad) -> Result<(), TursoError> {
     }
     match statement.object() {
         DefaultGraph => Err(TursoError::InvalidDefaultGraphTerm),
-        TaggedString(_, _, Some(_)) => Err(TursoError::UnsupportedBaseDirection),
         _ => Ok(()),
     }
 }
@@ -494,17 +501,32 @@ fn stored_form(term: HeapTerm) -> HeapTerm {
     }
 }
 
-/// The datatype, language tag, and lexical form that the store holds a
-/// literal by, in its stored form. Every literal has a datatype: a plain
-/// string, `xsd:string`, and a language string, `rdf:langString`. Without a
-/// language tag, the tag is empty.
-fn literal_row(term: &HeapTerm) -> Result<(Datatype, &str, &str), TursoError> {
+/// The datatype, language tag, base direction, and lexical form that the
+/// store holds a literal by, in its stored form. Every literal has a
+/// datatype: a plain string, `xsd:string`; a language string,
+/// `rdf:langString`; and one with a base direction, `rdf:dirLangString`.
+/// Without a language tag, the tag is empty; without a base direction, the
+/// direction is 0, and otherwise 1 for left to right and 2 for right to
+/// left.
+fn literal_row(term: &HeapTerm) -> Result<(Datatype, &str, i64, &str), TursoError> {
     Ok(match term {
-        HeapTerm::String(value) => (Datatype::Xsd(xsd::STRING), "", value),
-        HeapTerm::TaggedString(value, language, _) => {
-            (Datatype::RdfLangString, language.as_str(), value)
+        HeapTerm::String(value) => (Datatype::Xsd(xsd::STRING), "", 0, value),
+        HeapTerm::TaggedString(value, language, None) => {
+            (Datatype::RdfLangString, language.as_str(), 0, value)
         },
-        HeapTerm::TypedLiteral(value, datatype) => (datatype.clone(), "", value),
+        HeapTerm::TaggedString(value, language, Some(direction)) => {
+            let direction = match direction {
+                BaseDirection::Ltr => 1,
+                BaseDirection::Rtl => 2,
+            };
+            (
+                Datatype::RdfDirLangString,
+                language.as_str(),
+                direction,
+                value,
+            )
+        },
+        HeapTerm::TypedLiteral(value, datatype) => (datatype.clone(), "", 0, value),
         HeapTerm::TypedValue(_) => unreachable!("a typed value is held as a typed literal"),
         HeapTerm::Iri(_) | HeapTerm::BNode(_) => unreachable!("a node is no literal"),
         HeapTerm::DefaultGraph => return Err(TursoError::InvalidDefaultGraphTerm),
@@ -512,12 +534,29 @@ fn literal_row(term: &HeapTerm) -> Result<(Datatype, &str, &str), TursoError> {
 }
 
 /// The literal that a row holds, as it was written: its spelling is kept,
-/// not parsed away. A plain string and a language string come back as
-/// such, and every other literal as a typed literal.
-fn literal(datatype: Datatype, language: Option<Language>, value: String) -> HeapTerm {
-    match (datatype, language) {
-        (Datatype::Xsd(xsd::STRING), None) => HeapTerm::String(value),
-        (Datatype::RdfLangString, Some(language)) => HeapTerm::TaggedString(value, language, None),
-        (datatype, _) => HeapTerm::TypedLiteral(value, datatype),
-    }
+/// not parsed away. A plain string and a language string, with or without
+/// a base direction, come back as such, and every other literal as a typed
+/// literal.
+fn literal(
+    datatype: Datatype,
+    language: Option<Language>,
+    direction: i64,
+    value: String,
+) -> Result<HeapTerm, TursoError> {
+    let direction = match direction {
+        0 => None,
+        1 => Some(BaseDirection::Ltr),
+        2 => Some(BaseDirection::Rtl),
+        _ => return Err(TursoError::UnknownBaseDirection(direction)),
+    };
+    Ok(match (datatype, language, direction) {
+        (Datatype::Xsd(xsd::STRING), None, None) => HeapTerm::String(value),
+        (Datatype::RdfLangString, Some(language), None) => {
+            HeapTerm::TaggedString(value, language, None)
+        },
+        (Datatype::RdfDirLangString, Some(language), Some(direction)) => {
+            HeapTerm::TaggedString(value, language, Some(direction))
+        },
+        (datatype, _, _) => HeapTerm::TypedLiteral(value, datatype),
+    })
 }
