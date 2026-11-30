@@ -158,3 +158,54 @@ async fn literals_come_back_as_they_were_spelled() {
     );
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn removing_deleting_and_clearing_take_statements_away() {
+    let mut store = SqliteStore::new().await.unwrap();
+    let all = HeapQuadPattern::default;
+    let quad = |s: &str, o| HeapQuad::new(HeapTerm::iri(s), HeapTerm::iri("urn:p"), o, None);
+    let of_a = [
+        quad("urn:a", HeapTerm::iri("urn:o")),
+        quad("urn:a", HeapTerm::string("x")),
+        quad("urn:a", HeapTerm::tagged_string("x", "en")),
+        quad("urn:a", HeapTerm::typed_literal("01", xsd::INTEGER)),
+    ];
+    let of_b = quad("urn:b", HeapTerm::iri("urn:o"));
+
+    let mut tx = store.write().await.unwrap();
+    for statement in of_a.iter().chain([&of_b]) {
+        tx.insert(statement.clone()).await.unwrap();
+    }
+    // Removing a statement leaves the others, even those that share its terms.
+    tx.remove(of_a[1].clone()).await.unwrap();
+    assert!(!tx.contains(of_a[1].to_quad_pattern()).await.unwrap());
+    assert_eq!(tx.count(all()).await.unwrap(), 4);
+    // Removing what is not there is no error, whatever its terms.
+    tx.remove(of_a[1].clone()).await.unwrap();
+    tx.remove(quad("urn:never", HeapTerm::string("seen")))
+        .await
+        .unwrap();
+    assert_eq!(tx.count(all()).await.unwrap(), 4);
+
+    // Deleting by a pattern takes every statement that matches it, and no
+    // other.
+    tx.delete(HeapQuadPattern::with_subject(HeapTerm::iri("urn:a")))
+        .await
+        .unwrap();
+    let left = tx.r#match(all()).try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(left, vec![of_b.clone()]);
+    tx.commit().await.unwrap();
+
+    // A transaction that is rolled back changes nothing.
+    let mut tx = store.write().await.unwrap();
+    tx.remove(of_b.clone()).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // What was committed lasts, and clearing takes all of it.
+    let mut tx = store.write().await.unwrap();
+    assert_eq!(tx.count(all()).await.unwrap(), 1);
+    tx.clear().await.unwrap();
+    assert!(tx.is_empty().await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(store.read().await.unwrap().is_empty().await.unwrap());
+}

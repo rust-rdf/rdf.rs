@@ -1,9 +1,12 @@
 // This is free and unencumbered software released into the public domain.
 
 use super::{NodeId, SqliteError};
-use alloc::string::{String, ToString};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use async_stream::stream;
-use futures::{Stream, stream::select};
+use futures::{Stream, TryStreamExt, stream::select};
 use rdf_model::{Datatype, HeapQuad, HeapQuadPattern, HeapTerm, QuadPattern, StatementPattern};
 use rdf_store::{ReadTransaction, WriteTransaction};
 
@@ -42,7 +45,17 @@ impl WriteTransaction for SqliteTransaction {
     }
 
     async fn clear(&mut self) -> Result<(), Self::Error> {
-        Ok(()) // TODO
+        // Every statement goes. The interned nodes stay: they are no
+        // statements, and later ones may use them again.
+        for sql in [
+            "DELETE FROM rdf_triple",
+            "DELETE FROM rdf_triple_str",
+            "DELETE FROM rdf_triple_num",
+            "DELETE FROM rdf_quad",
+        ] {
+            self.tx.execute(sql, ()).await?;
+        }
+        Ok(())
     }
 
     async fn insert(
@@ -86,16 +99,59 @@ impl WriteTransaction for SqliteTransaction {
 
     async fn remove(
         &mut self,
-        _statement: impl Into<Self::Statement> + Send,
+        statement: impl Into<Self::Statement> + Send,
     ) -> Result<(), Self::Error> {
-        Ok(()) // FIXME
+        use HeapTerm::*;
+        let statement = statement.into();
+        check(&statement)?;
+        // A statement whose terms were never interned was never stored, so
+        // there is nothing to remove; nor is anything interned by asking.
+        let Some(s) = self.find_node(statement.subject()).await? else {
+            return Ok(());
+        };
+        let Some(p) = self.find_node(statement.predicate()).await? else {
+            return Ok(());
+        };
+        match stored_form(statement.object().clone()) {
+            o @ (Iri(_) | BNode(_)) => {
+                let Some(o) = self.find_node(&o).await? else {
+                    return Ok(());
+                };
+                self.tx
+                    .execute(
+                        "DELETE FROM rdf_triple WHERE s = ? AND p = ? AND o = ?",
+                        (s, p, o),
+                    )
+                    .await?;
+            },
+            String(o_val) => self.delete_triple_str(s, p, 0, "", &o_val).await?,
+            TaggedString(o_val, o_lang, _) => {
+                self.delete_triple_str(s, p, 0, &o_lang, &o_val).await?
+            },
+            TypedLiteral(o_val, o_dt) => {
+                let o_dt = self.find_node_id(0, &o_dt.iri_string()).await?;
+                let Some(o_dt) = o_dt else {
+                    return Ok(());
+                };
+                self.delete_triple_str(s, p, o_dt, "", &o_val).await?
+            },
+            TypedValue(_) => unreachable!("a typed value is held as a typed literal"),
+            DefaultGraph => return Err(SqliteError::InvalidDefaultGraphTerm),
+        }
+        Ok(())
     }
 
     async fn delete(
         &mut self,
-        _pattern: impl Into<Self::StatementPattern> + Send,
+        pattern: impl Into<Self::StatementPattern> + Send,
     ) -> Result<(), Self::Error> {
-        Ok(()) // TODO
+        // The statements that match are found first, and then removed one by
+        // one, all within this transaction.
+        let matching: Vec<HeapQuad> = self.r#match(pattern.into()).try_collect().await?;
+        for statement in matching {
+            self.remove(statement).await?;
+        }
+        Ok(())
     }
 }
 
@@ -179,6 +235,51 @@ impl SqliteTransaction {
             .await
             .map(|count| count > 0)
             .map_err(|e| e.into())
+    }
+
+    async fn delete_triple_str(
+        &mut self,
+        s: NodeId,
+        p: NodeId,
+        o_dt: NodeId,
+        o_lang: &str,
+        o_val: &str,
+    ) -> Result<(), SqliteError> {
+        self.tx
+            .execute(
+                r#"
+                DELETE FROM rdf_triple_str
+                  WHERE s = ? AND p = ? AND o_dt = ? AND o_lang = ? AND o_val = ?
+                "#,
+                (s, p, o_dt, o_lang, o_val),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The id of a node, if the store has interned it.
+    async fn find_node(&self, term: &HeapTerm) -> Result<Option<NodeId>, SqliteError> {
+        match term {
+            HeapTerm::Iri(val) => self.find_node_id(0, val).await,
+            HeapTerm::BNode(val) => self.find_node_id(1, val).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// The id of the node of a kind and a value, if the store has interned
+    /// it.
+    async fn find_node_id(&self, kind: i64, val: &str) -> Result<Option<NodeId>, SqliteError> {
+        let mut rows = self
+            .tx
+            .query(
+                "SELECT id FROM rdf_node WHERE kind = ? AND val = ?",
+                (kind, val),
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(row.get::<NodeId>(0)?)),
+            None => Ok(None),
+        }
     }
 
     async fn intern_node(&mut self, term: &HeapTerm) -> Result<NodeId, SqliteError> {
