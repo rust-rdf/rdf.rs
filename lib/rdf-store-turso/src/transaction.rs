@@ -117,6 +117,8 @@ impl WriteTransaction for TursoTransaction {
             "DELETE FROM rdf_triple_str",
             "DELETE FROM rdf_triple_num",
             "DELETE FROM rdf_quad",
+            "DELETE FROM rdf_quad_str",
+            "DELETE FROM rdf_quad_num",
         ] {
             self.tx.execute(sql, ()).await?;
         }
@@ -130,17 +132,21 @@ impl WriteTransaction for TursoTransaction {
         use HeapTerm::*;
         let statement = statement.into();
         check(&statement)?;
+        let g = match named_graph(&statement) {
+            Some(g) => Some(self.intern_node(g).await?),
+            None => None,
+        };
         let s = self.intern_node(statement.subject()).await?;
         let p = self.intern_node(statement.predicate()).await?;
         match stored_form(statement.object().clone()) {
             o @ (Iri(_) | BNode(_)) => {
                 let o = self.intern_node(&o).await?;
-                self.insert_triple(s, p, o).await?;
+                self.insert_triple(g, s, p, o).await?;
             },
             o => {
                 let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
                 let o_dt = self.intern_iri(&o_dt.iri_string()).await?;
-                self.insert_triple_str(s, p, o_dt, o_lang, o_dir, o_val)
+                self.insert_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
                     .await?;
             },
         }
@@ -156,6 +162,13 @@ impl WriteTransaction for TursoTransaction {
         check(&statement)?;
         // A statement whose terms were never interned was never stored, so
         // there is nothing to remove; nor is anything interned by asking.
+        let g = match named_graph(&statement) {
+            Some(g) => match self.find_node(g).await? {
+                Some(g) => Some(g),
+                None => return Ok(()),
+            },
+            None => None,
+        };
         let Some(s) = self.find_node(statement.subject()).await? else {
             return Ok(());
         };
@@ -167,19 +180,14 @@ impl WriteTransaction for TursoTransaction {
                 let Some(o) = self.find_node(&o).await? else {
                     return Ok(());
                 };
-                self.tx
-                    .execute(
-                        "DELETE FROM rdf_triple WHERE s = ? AND p = ? AND o = ?",
-                        (s, p, o),
-                    )
-                    .await?;
+                self.delete_triple(g, s, p, o).await?;
             },
             o => {
                 let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
                 let Some(o_dt) = self.find_node_id(0, &o_dt.iri_string()).await? else {
                     return Ok(());
                 };
-                self.delete_triple_str(s, p, o_dt, o_lang, o_dir, o_val)
+                self.delete_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
                     .await?
             },
         }
@@ -213,51 +221,87 @@ impl ReadTransaction for TursoTransaction {
         // A typed value is held by its lexical form, so it is matched by it.
         let (s, p, o, g) = pattern.into().into_inner();
         let pattern = QuadPattern::new(s, p, o.map(stored_form), g);
-        let stream1 = self.match_triples(pattern.clone());
-        let stream2 = self.match_triples_str(pattern.clone());
-        let stream3 = self.match_triples_num(pattern.clone());
-        select(stream1, select(stream2, stream3))
+        let nodes = self.match_nodes(pattern.clone());
+        let strings = self.match_strings(pattern.clone());
+        let numbers = self.match_numbers(pattern.clone());
+        select(nodes, select(strings, numbers))
     }
 }
 
 impl TursoTransaction {
-    async fn insert_triple(&mut self, s: NodeId, p: NodeId, o: NodeId) -> Result<bool, TursoError> {
-        self.tx
-            .execute(
-                r#"
-                INSERT INTO rdf_triple (s, p, o) VALUES (?, ?, ?)
-                  ON CONFLICT DO NOTHING
-                "#,
-                (s, p, o),
-            )
-            .await
-            .map(|count| count > 0)
-            .map_err(|e| e.into())
+    /// Writes a statement whose object is a node, into the default graph or
+    /// a named one.
+    async fn insert_triple(
+        &mut self,
+        g: Option<NodeId>,
+        s: NodeId,
+        p: NodeId,
+        o: NodeId,
+    ) -> Result<bool, TursoError> {
+        let count = match g {
+            None => {
+                self.tx
+                    .execute(
+                        "INSERT INTO rdf_triple (s, p, o) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                        (s, p, o),
+                    )
+                    .await?
+            },
+            Some(g) => self
+                .tx
+                .execute(
+                    "INSERT INTO rdf_quad (g, s, p, o) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    (g, s, p, o),
+                )
+                .await?,
+        };
+        Ok(count > 0)
     }
 
+    /// Writes a statement whose object is a number, into the default graph or
+    /// a named one.
     #[allow(unused)]
     async fn insert_triple_num(
         &mut self,
+        g: Option<NodeId>,
         s: NodeId,
         p: NodeId,
         o_dt: NodeId,
         o_val: &str,
     ) -> Result<bool, TursoError> {
-        self.tx
-            .execute(
-                r#"
-                INSERT INTO rdf_triple_num (s, p, o_dt, o_val) VALUES (?, ?, ?, ?)
-                  ON CONFLICT DO NOTHING
-                "#,
-                (s, p, o_dt, o_val),
-            )
-            .await
-            .map(|count| count > 0)
-            .map_err(|e| e.into())
+        let count = match g {
+            None => {
+                self.tx
+                    .execute(
+                        r#"
+                        INSERT INTO rdf_triple_num (s, p, o_dt, o_val) VALUES (?, ?, ?, ?)
+                          ON CONFLICT DO NOTHING
+                        "#,
+                        (s, p, o_dt, o_val),
+                    )
+                    .await?
+            },
+            Some(g) => {
+                self.tx
+                    .execute(
+                        r#"
+                        INSERT INTO rdf_quad_num (g, s, p, o_dt, o_val) VALUES (?, ?, ?, ?, ?)
+                          ON CONFLICT DO NOTHING
+                        "#,
+                        (g, s, p, o_dt, o_val),
+                    )
+                    .await?
+            },
+        };
+        Ok(count > 0)
     }
 
+    /// Writes a statement whose object is a literal held by its spelling,
+    /// into the default graph or a named one.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_triple_str(
         &mut self,
+        g: Option<NodeId>,
         s: NodeId,
         p: NodeId,
         o_dt: NodeId,
@@ -265,22 +309,71 @@ impl TursoTransaction {
         o_dir: i64,
         o_val: &str,
     ) -> Result<bool, TursoError> {
-        self.tx
-            .execute(
-                r#"
-                INSERT INTO rdf_triple_str (s, p, o_dt, o_lang, o_dir, o_val)
-                  VALUES (?, ?, ?, ?, ?, ?)
-                  ON CONFLICT DO NOTHING
-                "#,
-                (s, p, o_dt, o_lang, o_dir, o_val),
-            )
-            .await
-            .map(|count| count > 0)
-            .map_err(|e| e.into())
+        let count = match g {
+            None => {
+                self.tx
+                    .execute(
+                        r#"
+                        INSERT INTO rdf_triple_str (s, p, o_dt, o_lang, o_dir, o_val)
+                          VALUES (?, ?, ?, ?, ?, ?)
+                          ON CONFLICT DO NOTHING
+                        "#,
+                        (s, p, o_dt, o_lang, o_dir, o_val),
+                    )
+                    .await?
+            },
+            Some(g) => {
+                self.tx
+                    .execute(
+                        r#"
+                        INSERT INTO rdf_quad_str (g, s, p, o_dt, o_lang, o_dir, o_val)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)
+                          ON CONFLICT DO NOTHING
+                        "#,
+                        (g, s, p, o_dt, o_lang, o_dir, o_val),
+                    )
+                    .await?
+            },
+        };
+        Ok(count > 0)
     }
 
+    /// Deletes a statement whose object is a node, from the default graph
+    /// or a named one.
+    async fn delete_triple(
+        &mut self,
+        g: Option<NodeId>,
+        s: NodeId,
+        p: NodeId,
+        o: NodeId,
+    ) -> Result<(), TursoError> {
+        match g {
+            None => {
+                self.tx
+                    .execute(
+                        "DELETE FROM rdf_triple WHERE s = ? AND p = ? AND o = ?",
+                        (s, p, o),
+                    )
+                    .await?
+            },
+            Some(g) => {
+                self.tx
+                    .execute(
+                        "DELETE FROM rdf_quad WHERE g = ? AND s = ? AND p = ? AND o = ?",
+                        (g, s, p, o),
+                    )
+                    .await?
+            },
+        };
+        Ok(())
+    }
+
+    /// Deletes a statement whose object is a literal held by its spelling,
+    /// from the default graph or a named one.
+    #[allow(clippy::too_many_arguments)]
     async fn delete_triple_str(
         &mut self,
+        g: Option<NodeId>,
         s: NodeId,
         p: NodeId,
         o_dt: NodeId,
@@ -288,16 +381,32 @@ impl TursoTransaction {
         o_dir: i64,
         o_val: &str,
     ) -> Result<(), TursoError> {
-        self.tx
-            .execute(
-                r#"
-                DELETE FROM rdf_triple_str
-                  WHERE s = ? AND p = ? AND o_dt = ? AND o_lang = ? AND o_dir = ?
-                    AND o_val = ?
-                "#,
-                (s, p, o_dt, o_lang, o_dir, o_val),
-            )
-            .await?;
+        match g {
+            None => {
+                self.tx
+                    .execute(
+                        r#"
+                        DELETE FROM rdf_triple_str
+                          WHERE s = ? AND p = ? AND o_dt = ? AND o_lang = ? AND o_dir = ?
+                            AND o_val = ?
+                        "#,
+                        (s, p, o_dt, o_lang, o_dir, o_val),
+                    )
+                    .await?
+            },
+            Some(g) => {
+                self.tx
+                    .execute(
+                        r#"
+                        DELETE FROM rdf_quad_str
+                          WHERE g = ? AND s = ? AND p = ? AND o_dt = ? AND o_lang = ?
+                            AND o_dir = ? AND o_val = ?
+                        "#,
+                        (g, s, p, o_dt, o_lang, o_dir, o_val),
+                    )
+                    .await?
+            },
+        };
         Ok(())
     }
 
@@ -370,14 +479,23 @@ impl TursoTransaction {
         row.get::<NodeId>(0).map_err(|e| e.into())
     }
 
-    fn match_triples(
+    /// The statements whose object is a node, in the default graph and in
+    /// named ones, that match a pattern.
+    fn match_nodes(
         &self,
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val AS s, np.val AS p, no.kind, no.val AS o
+                SELECT ns.kind, ns.val, np.val, no.kind, no.val, NULL, NULL
                   FROM rdf_triple t
+                  JOIN rdf_node ns ON t.s = ns.id
+                  JOIN rdf_node np ON t.p = np.id
+                  JOIN rdf_node no ON t.o = no.id
+                UNION ALL
+                SELECT ns.kind, ns.val, np.val, no.kind, no.val, ng.kind, ng.val
+                  FROM rdf_quad t
+                  JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
                   JOIN rdf_node no ON t.o = no.id
@@ -387,23 +505,33 @@ impl TursoTransaction {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
                 let p = HeapTerm::iri(row.get::<String>(2)?);
                 let o = node(row.get::<i64>(3)?, row.get::<String>(4)?)?;
-                let g: Option<HeapTerm> = None;
+                let g = graph(row.get::<Option<i64>>(5)?, row.get::<Option<String>>(6)?)?;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
-                    yield Ok(HeapQuad::new(s, p, o, None));
+                    yield Ok(HeapQuad::new(s, p, o, g));
                 }
             }
         }
     }
 
-    fn match_triples_str(
+    /// The statements whose object is a literal held by its spelling, in the
+    /// default graph and in named ones, that match a pattern.
+    fn match_strings(
         &self,
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt,
-                       nullif(t.o_lang, ''), t.o_dir, t.o_val
+                SELECT ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
+                       NULL, NULL
                   FROM rdf_triple_str t
+                  JOIN rdf_node nd ON t.o_dt = nd.id
+                  JOIN rdf_node ns ON t.s = ns.id
+                  JOIN rdf_node np ON t.p = np.id
+                UNION ALL
+                SELECT ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
+                       ng.kind, ng.val
+                  FROM rdf_quad_str t
+                  JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
@@ -417,22 +545,31 @@ impl TursoTransaction {
                 let o_dir = row.get::<i64>(5)?;
                 let o_val = row.get::<String>(6)?;
                 let o = literal(o_dt, o_lang, o_dir, o_val)?;
-                let g: Option<HeapTerm> = None;
+                let g = graph(row.get::<Option<i64>>(7)?, row.get::<Option<String>>(8)?)?;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
-                    yield Ok(HeapQuad::new(s, p, o, None));
+                    yield Ok(HeapQuad::new(s, p, o, g));
                 }
             }
         }
     }
 
-    fn match_triples_num(
+    /// The statements whose object is a number, in the default graph and in
+    /// named ones, that match a pattern.
+    fn match_numbers(
         &self,
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt, t.o_val
+                SELECT ns.kind, ns.val, np.val, nd.val, t.o_val, NULL, NULL
                   FROM rdf_triple_num t
+                  JOIN rdf_node nd ON t.o_dt = nd.id
+                  JOIN rdf_node ns ON t.s = ns.id
+                  JOIN rdf_node np ON t.p = np.id
+                UNION ALL
+                SELECT ns.kind, ns.val, np.val, nd.val, t.o_val, ng.kind, ng.val
+                  FROM rdf_quad_num t
+                  JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
@@ -444,12 +581,29 @@ impl TursoTransaction {
                 let o_dt = row.get::<Option<String>>(3)?.map(Datatype::from_iri);
                 let o_val = row.get::<String>(4)?;
                 let o = HeapTerm::from((o_val, o_dt, None));
-                let g: Option<HeapTerm> = None;
+                let g = graph(row.get::<Option<i64>>(5)?, row.get::<Option<String>>(6)?)?;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
-                    yield Ok(HeapQuad::new(s, p, o, None));
+                    yield Ok(HeapQuad::new(s, p, o, g));
                 }
             }
         }
+    }
+}
+
+/// The name of the graph that a statement is in, unless it is in the
+/// default graph, which the default-graph marker stands for too.
+fn named_graph(statement: &HeapQuad) -> Option<&HeapTerm> {
+    statement
+        .context()
+        .filter(|graph| !matches!(graph, HeapTerm::DefaultGraph))
+}
+
+/// The graph that a row's statement is in: a named graph, by the node that
+/// names it, or the default graph, as no graph at all.
+fn graph(kind: Option<i64>, value: Option<String>) -> Result<Option<HeapTerm>, TursoError> {
+    match (kind, value) {
+        (Some(kind), Some(value)) => node(kind, value).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -464,12 +618,13 @@ fn node(kind: i64, value: String) -> Result<HeapTerm, TursoError> {
 }
 
 /// Refuses, before anything is written, a statement that the store cannot
-/// hold as it was given: one in a named graph, and one whose subject is a
-/// literal or whose predicate is not an IRI.
+/// hold as it was given: one whose subject or graph name is a literal, or
+/// whose predicate is not an IRI.
 fn check(statement: &HeapQuad) -> Result<(), TursoError> {
     use HeapTerm::*;
-    if statement.context().is_some() {
-        return Err(TursoError::UnsupportedNamedGraph);
+    match statement.context() {
+        None | Some(Iri(_) | BNode(_) | DefaultGraph) => {},
+        Some(_) => return Err(TursoError::InvalidLiteralTerm),
     }
     match statement.subject() {
         Iri(_) | BNode(_) => {},

@@ -6,10 +6,10 @@ use core::sync::atomic::AtomicBool;
 use rdf_store::Store;
 use turso::{Builder, Connection, Database};
 
-/// A Turso-backed store, currently limited to the default graph.
-/// Named-graph insertion returns [`TursoError::UnsupportedNamedGraph`] rather
-/// than discarding the graph name. The default-graph singleton is accepted as
-/// an alias for a quad's `None` context.
+/// A Turso-backed quad store: it holds statements in the default
+/// graph and in named graphs, named by IRIs or blank nodes. The
+/// default-graph marker is accepted as an alias for a quad's `None`
+/// context; the `urn:rdf:default-graph` IRI names a graph like any other.
 #[allow(unused)]
 #[derive(Debug)]
 pub struct TursoStore {

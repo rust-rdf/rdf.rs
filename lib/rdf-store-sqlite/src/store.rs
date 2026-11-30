@@ -5,11 +5,10 @@ use alloc::{boxed::Box, string::ToString};
 use libsql::{Builder, Connection, Database, TransactionBehavior};
 use rdf_store::Store;
 
-/// A SQLite-backed store, through libsql, currently limited to the default
-/// graph.
-/// Named-graph insertion returns [`SqliteError::UnsupportedNamedGraph`] rather
-/// than discarding the graph name. The default-graph singleton is accepted as
-/// an alias for a quad's `None` context.
+/// A SQLite-backed quad store, through libsql: it holds statements in the default
+/// graph and in named graphs, named by IRIs or blank nodes. The
+/// default-graph marker is accepted as an alias for a quad's `None`
+/// context; the `urn:rdf:default-graph` IRI names a graph like any other.
 #[allow(unused)]
 #[derive(Debug)]
 pub struct SqliteStore {

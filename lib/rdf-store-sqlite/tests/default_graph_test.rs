@@ -7,35 +7,95 @@ use rdf_model::{DEFAULT_GRAPH, DEFAULT_GRAPH_URN, HeapQuad, HeapQuadPattern, Hea
 use rdf_store_sqlite::{ReadTransaction, SqliteError, SqliteStore, Store, WriteTransaction};
 
 #[tokio::test]
-async fn default_graph_matching_is_explicit_and_named_graph_writes_are_rejected() {
+async fn named_graphs_are_kept_apart_from_the_default_graph_and_each_other() {
     let mut store = SqliteStore::new().await.unwrap();
     let mut tx = store.write().await.unwrap();
-    let quad = HeapQuad::new(
-        HeapTerm::iri("urn:s"),
-        HeapTerm::iri("urn:p"),
+    let triple = |o: &HeapTerm| {
+        HeapQuad::new(
+            HeapTerm::iri("urn:s"),
+            HeapTerm::iri("urn:p"),
+            o.clone(),
+            None,
+        )
+    };
+    let all = HeapQuadPattern::default;
+    let objects = [
+        HeapTerm::iri("urn:o"),
         HeapTerm::string("o"),
-        Some(DEFAULT_GRAPH.into()),
-    );
-    tx.insert(quad.clone()).await.unwrap();
-    assert_eq!(
-        tx.count(HeapQuadPattern::with_default_context())
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        tx.r#match(quad.to_quad_pattern())
+        HeapTerm::tagged_string_with_dir("o", "ar", rdf_model::BaseDirection::Rtl),
+        HeapTerm::typed_literal("1", xsd::INTEGER),
+    ];
+    let graphs = [
+        HeapTerm::iri("urn:g"),
+        HeapTerm::bnode("g"),
+        // The default graph's IRI names a graph like any other.
+        HeapTerm::iri(DEFAULT_GRAPH_URN),
+    ];
+    for object in &objects {
+        // The default-graph marker stands for the default graph.
+        tx.insert(triple(object)).await.unwrap();
+        tx.insert(HeapQuad::new(
+            HeapTerm::iri("urn:s"),
+            HeapTerm::iri("urn:p"),
+            object.clone(),
+            Some(DEFAULT_GRAPH.into()),
+        ))
+        .await
+        .unwrap();
+        for graph in &graphs {
+            tx.insert(triple(object).with_context(graph.clone()))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(tx.count(all()).await.unwrap(), 16);
+    let in_default = HeapQuadPattern::with_default_context();
+    assert_eq!(tx.count(in_default.clone()).await.unwrap(), 4);
+    for graph in &graphs {
+        let mut found = tx
+            .r#match(HeapQuadPattern::with_context(graph.clone()))
             .try_collect::<Vec<_>>()
             .await
-            .unwrap(),
-        vec![quad.clone()]
-    );
-    let named = quad.with_context(HeapTerm::iri(DEFAULT_GRAPH_URN));
+            .unwrap();
+        found.sort();
+        let mut expected: Vec<_> = objects
+            .iter()
+            .map(|object| triple(object).with_context(graph.clone()))
+            .collect();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+    let mut contexts = tx.contexts().try_collect::<Vec<_>>().await.unwrap();
+    contexts.sort();
+    let mut names = graphs.to_vec();
+    names.sort();
+    assert_eq!(contexts, names);
+
+    // Removing a statement from one graph leaves the same triple in the others.
+    let named = triple(&objects[1]).with_context(graphs[0].clone());
+    tx.remove(named.clone()).await.unwrap();
     assert!(!tx.contains(named.to_quad_pattern()).await.unwrap());
+    assert!(
+        tx.contains(triple(&objects[1]).to_quad_pattern())
+            .await
+            .unwrap()
+    );
+    assert_eq!(tx.count(all()).await.unwrap(), 15);
+    // Deleting a graph's statements takes those alone.
+    tx.delete(HeapQuadPattern::with_context(graphs[1].clone()))
+        .await
+        .unwrap();
+    assert_eq!(tx.count(all()).await.unwrap(), 11);
+    assert_eq!(tx.count(in_default).await.unwrap(), 4);
+
+    // A literal names no graph.
+    let in_literal = triple(&objects[0]).with_context(HeapTerm::string("g"));
     assert!(matches!(
-        tx.insert(named).await,
-        Err(SqliteError::UnsupportedNamedGraph)
+        tx.insert(in_literal).await,
+        Err(SqliteError::InvalidLiteralTerm)
     ));
+    tx.clear().await.unwrap();
+    assert!(tx.is_empty().await.unwrap());
     tx.rollback().await.unwrap();
 }
 
