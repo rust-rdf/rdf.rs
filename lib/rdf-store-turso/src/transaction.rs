@@ -280,6 +280,19 @@ impl TursoTransaction {
 }
 
 impl TursoTransaction {
+    /// The database connection that this transaction runs on, to read and
+    /// write an application's own tables within the transaction, so that
+    /// they commit or roll back together with the store's changes.
+    ///
+    /// What runs on the connection is part of this transaction until it
+    /// ends. End it only by committing or rolling it back, never by a
+    /// statement such as `COMMIT` on the connection, and change the store's
+    /// own tables, whose names begin with `rdf_`, only through the
+    /// transaction.
+    pub fn connection(&self) -> &turso::Connection {
+        &self.tx
+    }
+
     /// The id of a node, if the store has interned it.
     async fn find_node(&self, term: &HeapTerm) -> Result<Option<NodeId>, TursoError> {
         match term {
