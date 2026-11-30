@@ -13,6 +13,18 @@ pub enum SqliteError {
     #[error("the default-graph marker is only valid in the graph slot")]
     InvalidDefaultGraphTerm,
 
+    /// A literal was given as a statement's subject or predicate.
+    #[error("a literal is only valid in the object slot")]
+    InvalidLiteralTerm,
+
+    /// A statement's predicate was not an IRI.
+    #[error("a predicate must be an IRI")]
+    InvalidPredicateTerm,
+
+    /// This backend does not store the base direction of a language string.
+    #[error("SQLite storage of a language string's base direction is not implemented")]
+    UnsupportedBaseDirection,
+
     /// The store holds a node of a kind that this version does not know.
     #[error("unknown node kind in the store: {0}")]
     UnknownNodeKind(i64),

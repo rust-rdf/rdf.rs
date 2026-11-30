@@ -38,9 +38,7 @@ impl<'conn> WriteTransaction for TursoTransaction<'conn> {
     ) -> Result<(), Self::Error> {
         use HeapTerm::*;
         let statement = statement.into();
-        if statement.context().is_some() {
-            return Err(TursoError::UnsupportedNamedGraph);
-        }
+        check(&statement)?;
         let s = self.intern_node(statement.subject()).await?;
         let p = self.intern_node(statement.predicate()).await?;
         match statement.object() {
@@ -171,7 +169,7 @@ impl<'conn> TursoTransaction<'conn> {
             HeapTerm::String(_)
             | HeapTerm::TaggedString(_, _, _)
             | HeapTerm::TypedValue(_)
-            | HeapTerm::TypedLiteral(_, _) => unreachable!(),
+            | HeapTerm::TypedLiteral(_, _) => return Err(TursoError::InvalidLiteralTerm),
         })
     }
 
@@ -295,5 +293,32 @@ fn node(kind: i64, value: String) -> Result<HeapTerm, TursoError> {
         0 => Ok(HeapTerm::Iri(value)),
         1 => Ok(HeapTerm::BNode(value)),
         _ => Err(TursoError::UnknownNodeKind(kind)),
+    }
+}
+
+/// Refuses, before anything is written, a statement that the store cannot
+/// hold as it was given: one in a named graph, one whose subject is a
+/// literal or whose predicate is not an IRI, and one whose object is a
+/// language string with a base direction, which the store has nowhere to
+/// keep.
+fn check(statement: &HeapQuad) -> Result<(), TursoError> {
+    use HeapTerm::*;
+    if statement.context().is_some() {
+        return Err(TursoError::UnsupportedNamedGraph);
+    }
+    match statement.subject() {
+        Iri(_) | BNode(_) => {},
+        DefaultGraph => return Err(TursoError::InvalidDefaultGraphTerm),
+        _ => return Err(TursoError::InvalidLiteralTerm),
+    }
+    match statement.predicate() {
+        Iri(_) => {},
+        DefaultGraph => return Err(TursoError::InvalidDefaultGraphTerm),
+        _ => return Err(TursoError::InvalidPredicateTerm),
+    }
+    match statement.object() {
+        DefaultGraph => Err(TursoError::InvalidDefaultGraphTerm),
+        TaggedString(_, _, Some(_)) => Err(TursoError::UnsupportedBaseDirection),
+        _ => Ok(()),
     }
 }

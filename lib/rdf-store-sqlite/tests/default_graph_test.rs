@@ -78,3 +78,40 @@ async fn blank_nodes_keep_their_kind_and_identifier() {
     assert_eq!(found, expected);
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn statements_that_cannot_be_held_as_given_are_refused() {
+    use rdf_model::BaseDirection;
+
+    let mut store = SqliteStore::new().await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    let quad = |s, p, o| HeapQuad::new(s, p, o, None);
+    let (iri, string) = (HeapTerm::iri, HeapTerm::string);
+
+    let literal_subject = quad(string("s"), iri("urn:p"), iri("urn:o"));
+    assert!(matches!(
+        tx.insert(literal_subject).await,
+        Err(SqliteError::InvalidLiteralTerm)
+    ));
+    for predicate in [HeapTerm::bnode("p"), string("p")] {
+        assert!(matches!(
+            tx.insert(quad(iri("urn:s"), predicate, iri("urn:o"))).await,
+            Err(SqliteError::InvalidPredicateTerm)
+        ));
+    }
+    let marker_subject = quad(DEFAULT_GRAPH.into(), iri("urn:p"), iri("urn:o"));
+    assert!(matches!(
+        tx.insert(marker_subject).await,
+        Err(SqliteError::InvalidDefaultGraphTerm)
+    ));
+    let directional = HeapTerm::tagged_string_with_dir("o", "ar", BaseDirection::Rtl);
+    assert!(matches!(
+        tx.insert(quad(iri("urn:s"), iri("urn:p"), directional))
+            .await,
+        Err(SqliteError::UnsupportedBaseDirection)
+    ));
+
+    // Nothing was stored, nor did anything panic.
+    assert!(tx.is_empty().await.unwrap());
+    tx.rollback().await.unwrap();
+}
