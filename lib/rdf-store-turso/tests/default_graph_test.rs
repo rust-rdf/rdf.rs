@@ -419,7 +419,12 @@ async fn every_literal_refers_to_its_datatype() {
 
     let mut rows = conn
         .query(
-            "SELECT d.val FROM rdf_triple_str t JOIN rdf_node d ON t.o_dt = d.id ORDER BY d.val",
+            r#"
+            SELECT d.val
+              FROM (SELECT o_dt FROM rdf_triple_str UNION ALL SELECT o_dt FROM rdf_triple_num) t
+              JOIN rdf_node d ON t.o_dt = d.id
+              ORDER BY d.val
+            "#,
             (),
         )
         .await
@@ -469,4 +474,96 @@ async fn a_triple_term_is_reported_as_one_that_cannot_be_read_yet() {
         .try_collect::<Vec<_>>()
         .await;
     assert!(matches!(found, Err(TursoError::UnsupportedTripleTerm)));
+}
+
+#[tokio::test]
+async fn numbers_spelled_canonically_are_held_as_numbers() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let path = path.to_str().unwrap();
+    let db = turso::Builder::new_local(path).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let quad = |o: HeapTerm| HeapQuad::new(HeapTerm::iri("urn:s"), HeapTerm::iri("urn:p"), o, None);
+    let canonical = [
+        ("42", xsd::INTEGER),
+        ("0", xsd::INTEGER),
+        ("-7", xsd::INT),
+        ("42", xsd::DECIMAL),
+        ("1.5E0", xsd::DOUBLE),
+        ("1.0E2", xsd::DOUBLE),
+        ("1.0E-1", xsd::DOUBLE),
+        ("0.0E0", xsd::DOUBLE),
+        ("1.5E0", xsd::FLOAT),
+    ];
+    let spelled_otherwise = [
+        ("042", xsd::INTEGER),
+        ("+5", xsd::INTEGER),
+        ("-0", xsd::INTEGER),
+        ("99999999999999999999", xsd::INTEGER),
+        ("300", xsd::BYTE),
+        ("42.0", xsd::DECIMAL),
+        ("1.5", xsd::DECIMAL),
+        ("100", xsd::DOUBLE),
+        ("1E0", xsd::DOUBLE),
+        ("-0.0E0", xsd::DOUBLE),
+        ("INF", xsd::DOUBLE),
+        ("NaN", xsd::DOUBLE),
+    ];
+    let literal = |(spelling, datatype): &(&str, xsd::Type)| {
+        HeapTerm::typed_literal(*spelling, datatype.clone())
+    };
+    let mut expected = Vec::new();
+    let mut tx = store.write().await.unwrap();
+    for literal in canonical.iter().chain(&spelled_otherwise).map(literal) {
+        tx.insert(quad(literal.clone())).await.unwrap();
+        expected.push(quad(literal));
+    }
+    // In a named graph too.
+    for literal in canonical.iter().map(literal) {
+        let named = quad(literal).with_context(HeapTerm::iri("urn:g"));
+        tx.insert(named.clone()).await.unwrap();
+        expected.push(named);
+    }
+    // A typed value has no spelling, and is given its canonical one.
+    tx.insert(quad(HeapTerm::typed_value(xsd::Value::from(1.5f64))))
+        .await
+        .unwrap();
+    expected.push(quad(HeapTerm::typed_literal("1.5E0", xsd::DOUBLE)));
+    tx.commit().await.unwrap();
+
+    // Every literal comes back as it was spelled, wherever it was held.
+    let tx = store.read().await.unwrap();
+    let mut found = tx
+        .r#match(HeapQuadPattern::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    found.sort();
+    expected.sort();
+    expected.dedup();
+    assert_eq!(found, expected);
+    drop(tx);
+    let count = |table: &'static str| {
+        let conn = &conn;
+        async move {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let mut rows = conn.query(&sql, ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        }
+    };
+    // The canonical spellings, and the typed value's, as numbers.
+    assert_eq!(count("rdf_triple_num").await, 9);
+    assert_eq!(count("rdf_quad_num").await, 9);
+    assert_eq!(count("rdf_triple_str").await, 12);
+
+    // And they are removed and deleted as any other statement is.
+    let mut tx = store.write().await.unwrap();
+    tx.remove(quad(literal(&canonical[4]))).await.unwrap();
+    tx.delete(HeapQuadPattern::with_context(HeapTerm::iri("urn:g")))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count("rdf_triple_num").await, 8);
+    assert_eq!(count("rdf_quad_num").await, 0);
 }

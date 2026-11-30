@@ -1,6 +1,9 @@
 // This is free and unencumbered software released into the public domain.
 
-use super::{NodeId, SqliteError};
+use super::{
+    NodeId, SqliteError,
+    number::{self, Number},
+};
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -18,9 +21,11 @@ type Language = String; // TODO
 ///
 /// A literal is stored as it is spelled, and read back so: a typed literal
 /// keeps its lexical form, even where it is not the canonical one. A typed
-/// value has no spelling of its own, so it is stored by its canonical
-/// lexical form, and read back as a typed literal of that form; a pattern
-/// that holds a typed value matches it so. A typed literal of `xsd:string`
+/// value has no spelling of its own, so it is stored by a canonical spelling
+/// of its value, and read back as a typed literal of that spelling; a pattern
+/// that holds a typed value matches it so. A number that is spelled
+/// canonically, and that SQLite holds exactly, is held as a number, and
+/// read back spelled canonically again. A typed literal of `xsd:string`
 /// is the same RDF term as the plain string, and is held and read back as
 /// that.
 pub struct SqliteTransaction {
@@ -84,9 +89,15 @@ impl WriteTransaction for SqliteTransaction {
             },
             o => {
                 let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
+                let o_num = number::number(&o_dt, o_val);
                 let o_dt = self.intern_iri(&o_dt.iri_string()).await?;
-                self.insert_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
-                    .await?;
+                match o_num {
+                    Some(o_num) => self.insert_triple_num(g, s, p, o_dt, o_num).await?,
+                    None => {
+                        self.insert_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
+                            .await?
+                    },
+                };
             },
         }
         Ok(())
@@ -123,11 +134,17 @@ impl WriteTransaction for SqliteTransaction {
             },
             o => {
                 let (o_dt, o_lang, o_dir, o_val) = literal_row(&o)?;
+                let o_num = number::number(&o_dt, o_val);
                 let Some(o_dt) = self.find_node_id(0, &o_dt.iri_string()).await? else {
                     return Ok(());
                 };
-                self.delete_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
-                    .await?
+                match o_num {
+                    Some(o_num) => self.delete_triple_num(g, s, p, o_dt, o_num).await?,
+                    None => {
+                        self.delete_triple_str(g, s, p, o_dt, o_lang, o_dir, o_val)
+                            .await?
+                    },
+                }
             },
         }
         Ok(())
@@ -197,17 +214,17 @@ impl SqliteTransaction {
         Ok(count > 0)
     }
 
-    /// Writes a statement whose object is a number, into the default graph or
-    /// a named one.
-    #[allow(unused)]
+    /// Writes a statement whose object is a literal held as a number, into
+    /// the default graph or a named one.
     async fn insert_triple_num(
         &mut self,
         g: Option<NodeId>,
         s: NodeId,
         p: NodeId,
         o_dt: NodeId,
-        o_val: &str,
+        o_num: Number,
     ) -> Result<bool, SqliteError> {
+        let o_num = sql_number(o_num);
         let count = match g {
             None => {
                 self.tx
@@ -216,7 +233,7 @@ impl SqliteTransaction {
                         INSERT INTO rdf_triple_num (s, p, o_dt, o_val) VALUES (?, ?, ?, ?)
                           ON CONFLICT DO NOTHING
                         "#,
-                        (s, p, o_dt, o_val),
+                        (s, p, o_dt, o_num),
                     )
                     .await?
             },
@@ -227,12 +244,50 @@ impl SqliteTransaction {
                         INSERT INTO rdf_quad_num (g, s, p, o_dt, o_val) VALUES (?, ?, ?, ?, ?)
                           ON CONFLICT DO NOTHING
                         "#,
-                        (g, s, p, o_dt, o_val),
+                        (g, s, p, o_dt, o_num),
                     )
                     .await?
             },
         };
         Ok(count > 0)
+    }
+
+    /// Deletes a statement whose object is a literal held as a number, from
+    /// the default graph or a named one.
+    async fn delete_triple_num(
+        &mut self,
+        g: Option<NodeId>,
+        s: NodeId,
+        p: NodeId,
+        o_dt: NodeId,
+        o_num: Number,
+    ) -> Result<(), SqliteError> {
+        let o_num = sql_number(o_num);
+        match g {
+            None => {
+                self.tx
+                    .execute(
+                        r#"
+                        DELETE FROM rdf_triple_num
+                          WHERE s = ? AND p = ? AND o_dt = ? AND o_val = ?
+                        "#,
+                        (s, p, o_dt, o_num),
+                    )
+                    .await?
+            },
+            Some(g) => {
+                self.tx
+                    .execute(
+                        r#"
+                        DELETE FROM rdf_quad_num
+                          WHERE g = ? AND s = ? AND p = ? AND o_dt = ? AND o_val = ?
+                        "#,
+                        (g, s, p, o_dt, o_num),
+                    )
+                    .await?
+            },
+        };
+        Ok(())
     }
 
     /// Writes a statement whose object is a literal held by its spelling,
@@ -517,9 +572,12 @@ impl SqliteTransaction {
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
                 let p = HeapTerm::iri(row.get::<String>(2)?);
-                let o_dt = row.get::<Option<String>>(3)?.map(Datatype::from_iri);
-                let o_val = row.get::<String>(4)?;
-                let o = HeapTerm::from((o_val, o_dt, None));
+                let o_dt = Datatype::from_iri(row.get::<String>(3)?);
+                let o_num = row_number(row.get_value(4)?)?;
+                let Some(o_val) = number::lexical(&o_dt, o_num) else {
+                    Err(SqliteError::InvalidNumber)?
+                };
+                let o = HeapTerm::TypedLiteral(o_val, o_dt);
                 let g = graph(row.get::<Option<i64>>(5)?, row.get::<Option<String>>(6)?)?;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
                     yield Ok(HeapQuad::new(s, p, o, g));
@@ -585,13 +643,14 @@ fn check(statement: &HeapQuad) -> Result<(), SqliteError> {
 }
 
 /// A term in the form that the store holds it in. A typed value is held as
-/// a typed literal of its canonical lexical form, and a typed literal of
+/// a typed literal of a canonical spelling of its value, and a typed literal of
 /// `xsd:string` as the plain string that it is; every other term, as it is.
 fn stored_form(term: HeapTerm) -> HeapTerm {
     match term {
         HeapTerm::TypedValue(value) => {
             let datatype = Datatype::from_iri(value.r#type().iri_string());
-            stored_form(HeapTerm::TypedLiteral(value.to_string(), datatype))
+            let lexical = number::respell(&datatype, value.to_string());
+            stored_form(HeapTerm::TypedLiteral(lexical, datatype))
         },
         HeapTerm::TypedLiteral(value, Datatype::Xsd(xsd::STRING)) => HeapTerm::String(value),
         term => term,
@@ -656,4 +715,21 @@ fn literal(
         },
         (datatype, _, _) => HeapTerm::TypedLiteral(value, datatype),
     })
+}
+
+/// A number as the driver binds it.
+fn sql_number(number: Number) -> libsql::Value {
+    match number {
+        Number::Integer(value) => libsql::Value::Integer(value),
+        Number::Real(value) => libsql::Value::Real(value),
+    }
+}
+
+/// A number as the driver gives it back from a `_num` table.
+fn row_number(value: libsql::Value) -> Result<Number, SqliteError> {
+    match value {
+        libsql::Value::Integer(value) => Ok(Number::Integer(value)),
+        libsql::Value::Real(value) => Ok(Number::Real(value)),
+        _ => Err(SqliteError::InvalidNumber),
+    }
 }

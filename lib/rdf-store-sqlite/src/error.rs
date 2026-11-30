@@ -26,6 +26,10 @@ pub enum SqliteError {
     #[error("unknown node kind in the store: {0}")]
     UnknownNodeKind(i64),
 
+    /// The store holds a number that cannot be a value of its datatype.
+    #[error("invalid number in the store")]
+    InvalidNumber,
+
     /// The store holds a base direction that this version does not know.
     #[error("unknown base direction in the store: {0}")]
     UnknownBaseDirection(i64),
