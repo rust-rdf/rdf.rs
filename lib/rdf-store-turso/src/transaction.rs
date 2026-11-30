@@ -608,11 +608,14 @@ fn graph(kind: Option<i64>, value: Option<String>) -> Result<Option<HeapTerm>, T
 }
 
 /// The node that an `rdf_node` row holds, by its kind: 0 for an IRI, and 1
-/// for a blank node, whose identifier is kept as it was given.
+/// for a blank node, whose identifier is kept as it was given. Kind 2 is
+/// set aside for RDF 1.2's triple terms, which the model's terms cannot
+/// hold yet.
 fn node(kind: i64, value: String) -> Result<HeapTerm, TursoError> {
     match kind {
         0 => Ok(HeapTerm::Iri(value)),
         1 => Ok(HeapTerm::BNode(value)),
+        2 => Err(TursoError::UnsupportedTripleTerm),
         _ => Err(TursoError::UnknownNodeKind(kind)),
     }
 }

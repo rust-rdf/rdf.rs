@@ -18,6 +18,10 @@ pub enum TursoError {
     #[error("a predicate must be an IRI")]
     InvalidPredicateTerm,
 
+    /// The store holds an RDF 1.2 triple term, which this version cannot read.
+    #[error("Turso storage of triple terms is not implemented")]
+    UnsupportedTripleTerm,
+
     /// The store holds a node of a kind that this version does not know.
     #[error("unknown node kind in the store: {0}")]
     UnknownNodeKind(i64),

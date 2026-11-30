@@ -437,3 +437,36 @@ async fn every_literal_refers_to_its_datatype() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_triple_term_is_reported_as_one_that_cannot_be_read_yet() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let path = path.to_str().unwrap();
+    let db = libsql::Builder::new_local(path).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    let mut store = SqliteStore::with_database(db).await.unwrap();
+    // A statement whose object is a node of the kind set aside for RDF
+    // 1.2's triple terms, written as a later version might write it.
+    let mut tx = store.write().await.unwrap();
+    let iri = |value: &str| HeapTerm::iri(value);
+    tx.insert(HeapQuad::new(
+        iri("urn:s"),
+        iri("urn:p"),
+        iri("urn:o"),
+        None,
+    ))
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    conn.execute("UPDATE rdf_node SET kind = 2 WHERE val = 'urn:o'", ())
+        .await
+        .unwrap();
+
+    let tx = store.read().await.unwrap();
+    let found = tx
+        .r#match(HeapQuadPattern::default())
+        .try_collect::<Vec<_>>()
+        .await;
+    assert!(matches!(found, Err(SqliteError::UnsupportedTripleTerm)));
+}

@@ -12,11 +12,11 @@ INSERT INTO "rdf_config" ("key", "val") VALUES ('epoch', 1767225600); -- 2026-01
 
 CREATE TABLE IF NOT EXISTS "rdf_node" (
     "id" integer NOT NULL,
-    "kind" integer NOT NULL,
+    "kind" integer NOT NULL, -- 0: IRI, 1: blank node, 2: triple term (RDF 1.2)
     "val" text NOT NULL,
     PRIMARY KEY ("id" AUTOINCREMENT),
     UNIQUE ("kind", "val"),
-    CHECK ("kind" IN (0, 1)),
+    CHECK ("kind" IN (0, 1, 2)),
     CHECK (length("val") > 0)
 );
 
