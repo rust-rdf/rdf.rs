@@ -49,6 +49,7 @@ pub enum SqliteError {
     #[error("invalid epoch in the store")]
     InvalidEpoch,
 
+    /// A transaction begun to read was asked to change the store.
     #[error("read-only transaction")]
     ReadOnly,
 

@@ -117,10 +117,12 @@ impl TursoStore {
         })
     }
 
-    /// A transaction of this store's, on a transaction of its connection.
-    fn transaction(&self, tx: Tx) -> TursoTransaction {
+    /// A transaction of this store's, on a transaction of its connection,
+    /// begun to read or to write.
+    fn transaction(&self, tx: Tx, read_only: bool) -> TursoTransaction {
         TursoTransaction {
             tx,
+            read_only,
             #[cfg(feature = "revisions")]
             revision: revision::Revision::new(self.clock.clone()),
         }
@@ -158,11 +160,11 @@ impl Store for TursoStore {
 
     async fn read(&mut self) -> Result<Self::Read, Self::Error> {
         let tx = Tx::begin(&self.conn, &self.dropped).await?;
-        Ok(self.transaction(tx))
+        Ok(self.transaction(tx, true))
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
         let tx = Tx::begin(&self.conn, &self.dropped).await?;
-        Ok(self.transaction(tx))
+        Ok(self.transaction(tx, false))
     }
 }

@@ -469,6 +469,36 @@ async fn expunging_keeps_the_nodes_that_an_application_holds() {
 }
 
 #[tokio::test]
+async fn interning_a_node_makes_no_revision() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    tx.intern(&HeapTerm::iri("urn:node")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(revisions(&conn).await.is_empty());
+    assert!(interned(&conn, "urn:node").await);
+}
+
+#[tokio::test]
+async fn an_erased_node_leaves_its_id_to_no_other() {
+    let (_directory, db, _conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let iri = |value: &str| HeapTerm::iri(value);
+    let node = iri("urn:gone");
+    let gone = HeapQuad::new(iri("urn:s"), iri("urn:p"), node.clone(), None);
+    insert(&mut store, &gone).await;
+    remove(&mut store, &gone).await;
+
+    let mut tx = store.write().await.unwrap();
+    let before = tx.intern(&node).await.unwrap();
+    // Every node goes, which leaves `rdf_node` empty.
+    tx.expunge(None, i64::MAX, &[]).await.unwrap();
+    let after = tx.intern(&node).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(after > before);
+}
+
+#[tokio::test]
 async fn an_expunge_is_a_revision_even_if_it_erases_nothing() {
     let (_directory, db, conn) = database().await;
     let mut store = TursoStore::with_database(db).await.unwrap();

@@ -41,6 +41,9 @@ type Language = String; // TODO
 #[derive(Debug)]
 pub struct TursoTransaction {
     pub(crate) tx: Tx,
+    /// Whether the transaction was begun to read, by `read`, so that
+    /// [`intern`](Self::intern) records no new node.
+    pub(crate) read_only: bool,
     /// The revision that this transaction makes, in a store that keeps
     /// revisions.
     #[cfg(feature = "revisions")]
@@ -291,6 +294,51 @@ impl TursoTransaction {
     /// transaction.
     pub fn connection(&self) -> &turso::Connection {
         &self.tx
+    }
+
+    /// The id that the store holds a node by, an IRI or a blank node, if it
+    /// has interned the node: the id of its row of `rdf_node`, by which an
+    /// application's own tables can refer to it. Looking a node up changes
+    /// nothing, whether the transaction was begun to read or to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TursoError::InvalidLiteralTerm`] for a literal, and
+    /// [`TursoError::InvalidDefaultGraphTerm`] for the default-graph marker.
+    pub async fn lookup(&self, node: &HeapTerm) -> Result<Option<NodeId>, TursoError> {
+        match node {
+            HeapTerm::Iri(_) | HeapTerm::BNode(_) => self.find_node(node).await,
+            HeapTerm::DefaultGraph => Err(TursoError::InvalidDefaultGraphTerm),
+            _ => Err(TursoError::InvalidLiteralTerm),
+        }
+    }
+
+    /// Interns a node, an IRI or a blank node, unless the store has
+    /// interned it already, and gives the id that the store holds it by,
+    /// as [`lookup`](Self::lookup) does. An id is never given to another
+    /// node, even once its own is gone.
+    ///
+    /// Only a transaction begun to write records a new node. One begun to
+    /// read changes nothing at all: it gives the id of a node that the
+    /// store has interned already, and refuses any other.
+    ///
+    /// A node is no statement, so interning one changes no statement, and
+    /// in a store that keeps revisions makes no revision. Expunging erases
+    /// the nodes that nothing refers to any longer, and knows an
+    /// application's references only by the columns that it names to
+    /// `expunge`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TursoError::ReadOnly`] for a node that the store has not
+    /// interned, if the transaction was begun to read;
+    /// [`TursoError::InvalidLiteralTerm`] for a literal; and
+    /// [`TursoError::InvalidDefaultGraphTerm`] for the default-graph marker.
+    pub async fn intern(&mut self, node: &HeapTerm) -> Result<NodeId, TursoError> {
+        if self.read_only {
+            return self.lookup(node).await?.ok_or(TursoError::ReadOnly);
+        }
+        self.intern_node(node).await
     }
 
     /// The id of a node, if the store has interned it.
