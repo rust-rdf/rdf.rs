@@ -38,3 +38,43 @@ async fn default_graph_matching_is_explicit_and_named_graph_writes_are_rejected(
     ));
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn blank_nodes_keep_their_kind_and_identifier() {
+    let mut store = TursoStore::new().await.unwrap();
+    let mut tx = store.write().await.unwrap();
+    let quads = [
+        HeapQuad::new(
+            HeapTerm::bnode("b0"),
+            HeapTerm::iri("urn:p"),
+            HeapTerm::bnode("b1"),
+            None,
+        ),
+        HeapQuad::new(
+            HeapTerm::bnode("b1"),
+            HeapTerm::iri("urn:p"),
+            HeapTerm::string("o"),
+            None,
+        ),
+        // An IRI that is spelled as a blank node identifier is still an IRI.
+        HeapQuad::new(
+            HeapTerm::iri("b0"),
+            HeapTerm::iri("urn:p"),
+            HeapTerm::iri("b1"),
+            None,
+        ),
+    ];
+    for quad in &quads {
+        tx.insert(quad.clone()).await.unwrap();
+    }
+    let mut found = tx
+        .r#match(HeapQuadPattern::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    found.sort();
+    let mut expected = quads.to_vec();
+    expected.sort();
+    assert_eq!(found, expected);
+    tx.rollback().await.unwrap();
+}

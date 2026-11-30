@@ -13,6 +13,10 @@ pub enum TursoError {
     #[error("the default-graph marker is only valid in the graph slot")]
     InvalidDefaultGraphTerm,
 
+    /// The store holds a node of a kind that this version does not know.
+    #[error("unknown node kind in the store: {0}")]
+    UnknownNodeKind(i64),
+
     #[error("read-only transaction")]
     ReadOnly,
 

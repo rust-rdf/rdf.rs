@@ -224,7 +224,7 @@ impl SqliteTransaction {
     ) -> impl Stream<Item = Result<HeapQuad, SqliteError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.val AS s, np.val AS p, no.val AS o
+                SELECT ns.kind, ns.val AS s, np.val AS p, no.kind, no.val AS o
                   FROM rdf_triple t
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
@@ -232,9 +232,9 @@ impl SqliteTransaction {
             "#, ()).await?; // TODO: use the pattern
 
             while let Some(row) = rows.next().await? {
-                let s = HeapTerm::iri(row.get::<String>(0)?);
-                let p = HeapTerm::iri(row.get::<String>(1)?);
-                let o = HeapTerm::iri(row.get::<String>(2)?);
+                let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
+                let p = HeapTerm::iri(row.get::<String>(2)?);
+                let o = node(row.get::<i64>(3)?, row.get::<String>(4)?)?;
                 let g: Option<HeapTerm> = None;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
                     yield Ok(HeapQuad::new(s, p, o, None));
@@ -249,7 +249,7 @@ impl SqliteTransaction {
     ) -> impl Stream<Item = Result<HeapQuad, SqliteError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.val AS s, np.val AS p, nd.val AS o_dt, nullif(t.o_lang, ''), t.o_val
+                SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt, nullif(t.o_lang, ''), t.o_val
                   FROM rdf_triple_str t
                   LEFT JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
@@ -257,11 +257,11 @@ impl SqliteTransaction {
             "#, ()).await?; // TODO: use the pattern
 
             while let Some(row) = rows.next().await? {
-                let s = HeapTerm::iri(row.get::<String>(0)?); // FIXME
-                let p = HeapTerm::iri(row.get::<String>(1)?);
-                let o_dt = row.get::<Option<String>>(2)?.map(Datatype::from_iri);
-                let o_lang = row.get::<Option<Language>>(3)?;
-                let o_val = row.get::<String>(4)?;
+                let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
+                let p = HeapTerm::iri(row.get::<String>(2)?);
+                let o_dt = row.get::<Option<String>>(3)?.map(Datatype::from_iri);
+                let o_lang = row.get::<Option<Language>>(4)?;
+                let o_val = row.get::<String>(5)?;
                 let o = HeapTerm::from((o_val, o_dt, o_lang));
                 let g: Option<HeapTerm> = None;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
@@ -277,7 +277,7 @@ impl SqliteTransaction {
     ) -> impl Stream<Item = Result<HeapQuad, SqliteError>> {
         stream! {
             let mut rows = self.tx.query(r#"
-                SELECT ns.val AS s, np.val AS p, nd.val AS o_dt, t.o_val
+                SELECT ns.kind, ns.val AS s, np.val AS p, nd.val AS o_dt, t.o_val
                   FROM rdf_triple_num t
                   LEFT JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
@@ -285,10 +285,10 @@ impl SqliteTransaction {
             "#, ()).await?; // TODO: use the pattern
 
             while let Some(row) = rows.next().await? {
-                let s = HeapTerm::iri(row.get::<String>(0)?); // FIXME
-                let p = HeapTerm::iri(row.get::<String>(1)?);
-                let o_dt = row.get::<Option<String>>(2)?.map(Datatype::from_iri);
-                let o_val = row.get::<String>(3)?;
+                let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
+                let p = HeapTerm::iri(row.get::<String>(2)?);
+                let o_dt = row.get::<Option<String>>(3)?.map(Datatype::from_iri);
+                let o_val = row.get::<String>(4)?;
                 let o = HeapTerm::from((o_val, o_dt, None));
                 let g: Option<HeapTerm> = None;
                 if pattern.matches(&s, &p, &o, g.as_ref()) {
@@ -296,5 +296,15 @@ impl SqliteTransaction {
                 }
             }
         }
+    }
+}
+
+/// The node that an `rdf_node` row holds, by its kind: 0 for an IRI, and 1
+/// for a blank node, whose identifier is kept as it was given.
+fn node(kind: i64, value: String) -> Result<HeapTerm, SqliteError> {
+    match kind {
+        0 => Ok(HeapTerm::Iri(value)),
+        1 => Ok(HeapTerm::BNode(value)),
+        _ => Err(SqliteError::UnknownNodeKind(kind)),
     }
 }
