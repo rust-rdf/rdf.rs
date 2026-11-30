@@ -30,14 +30,19 @@ type Language = String; // TODO
 /// is the same RDF term as the plain string, and is held and read back as
 /// that.
 ///
+/// A transaction begun to read, by `read`, changes nothing. As in RDF.rs's
+/// other stores, whatever would change the store is refused there as
+/// [`SqliteError::ReadOnly`], even where it would change nothing. It still
+/// ends by being committed, rolled back, or dropped.
+///
 /// In a store that keeps revisions, a write transaction that changes
 /// something is a revision of the store, and reads see only the
 /// statements that hold; see [`SqliteStore`](crate::SqliteStore).
 pub struct SqliteTransaction {
     pub(crate) tx: libsql::Transaction,
-    /// Whether the transaction was begun to read, by `read`, so that
-    /// [`intern`](Self::intern) records no new node.
-    pub(crate) read_only: bool,
+    /// Whether the transaction was begun to write, by `write`. One begun to
+    /// read changes nothing.
+    pub(crate) writable: bool,
     /// The revision that this transaction makes, in a store that keeps
     /// revisions.
     #[cfg(feature = "revisions")]
@@ -67,6 +72,7 @@ impl WriteTransaction for SqliteTransaction {
     }
 
     async fn clear(&mut self) -> Result<(), Self::Error> {
+        self.ensure_writable()?;
         // Every statement goes. The interned nodes stay: they are no
         // statements, and later ones may use them again.
         self.clear_rows().await
@@ -76,6 +82,7 @@ impl WriteTransaction for SqliteTransaction {
         &mut self,
         statement: impl Into<Self::Statement> + Send,
     ) -> Result<(), Self::Error> {
+        self.ensure_writable()?;
         use HeapTerm::*;
         let statement = statement.into();
         check(&statement)?;
@@ -108,6 +115,7 @@ impl WriteTransaction for SqliteTransaction {
         &mut self,
         statement: impl Into<Self::Statement> + Send,
     ) -> Result<(), Self::Error> {
+        self.ensure_writable()?;
         use HeapTerm::*;
         let statement = statement.into();
         check(&statement)?;
@@ -153,6 +161,7 @@ impl WriteTransaction for SqliteTransaction {
         &mut self,
         pattern: impl Into<Self::StatementPattern> + Send,
     ) -> Result<(), Self::Error> {
+        self.ensure_writable()?;
         // The statements that match are found first, and then removed one by
         // one, all within this transaction.
         let matching: Vec<HeapQuad> = self.r#match(pattern.into()).try_collect().await?;
@@ -230,9 +239,18 @@ impl SqliteTransaction {
     /// ends. End it only by committing or rolling it back, never by a
     /// statement such as `COMMIT` on the connection, and change the store's
     /// own tables, whose names begin with `rdf_`, only through the
-    /// transaction.
+    /// transaction. In a transaction begun to read, make no change through
+    /// the connection either.
     pub fn connection(&self) -> &libsql::Connection {
         &self.tx
+    }
+
+    /// Refuses a change unless the transaction was begun to write.
+    pub(crate) fn ensure_writable(&self) -> Result<(), SqliteError> {
+        match self.writable {
+            true => Ok(()),
+            false => Err(SqliteError::ReadOnly),
+        }
     }
 
     /// The id that the store holds a node by, an IRI or a blank node, if it
@@ -274,7 +292,7 @@ impl SqliteTransaction {
     /// [`SqliteError::InvalidLiteralTerm`] for a literal; and
     /// [`SqliteError::InvalidDefaultGraphTerm`] for the default-graph marker.
     pub async fn intern(&mut self, node: &HeapTerm) -> Result<NodeId, SqliteError> {
-        if self.read_only {
+        if !self.writable {
             return self.lookup(node).await?.ok_or(SqliteError::ReadOnly);
         }
         self.intern_node(node).await

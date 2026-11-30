@@ -534,6 +534,24 @@ async fn only_a_graph_can_be_expunged() {
 }
 
 #[tokio::test]
+async fn a_transaction_begun_to_read_names_no_origin_and_expunges_nothing() {
+    let (_directory, db, conn) = database().await;
+    let mut store = TursoStore::with_database(db).await.unwrap();
+    let a = statement("a");
+    insert(&mut store, &a).await;
+    remove(&mut store, &a).await;
+
+    let mut tx = store.read().await.unwrap();
+    let origin = tx.set_origin(HeapTerm::iri("urn:origin")).await;
+    assert!(matches!(origin, Err(TursoError::ReadOnly)));
+    let expunged = tx.expunge(None, i64::MAX, &[]).await;
+    assert!(matches!(expunged, Err(TursoError::ReadOnly)));
+    tx.commit().await.unwrap();
+    assert_eq!(rows(&conn, "rdf_triple_str").await, [(1, Some(2))]);
+    assert_eq!(revisions(&conn).await.len(), 2);
+}
+
+#[tokio::test]
 async fn a_store_that_keeps_no_revisions_is_refused() {
     let (_directory, db, conn) = database().await;
     // As a build without the feature makes it.

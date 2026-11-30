@@ -82,10 +82,12 @@ impl SqliteTransaction {
     ///
     /// # Errors
     ///
-    /// Returns [`SqliteError::InvalidLiteralTerm`] if the origin is a
-    /// literal, and [`SqliteError::InvalidDefaultGraphTerm`] if it is the
-    /// default-graph marker.
+    /// Returns [`SqliteError::ReadOnly`] if the transaction was begun to
+    /// read, [`SqliteError::InvalidLiteralTerm`] if the origin is a literal,
+    /// and [`SqliteError::InvalidDefaultGraphTerm`] if it is the default-graph
+    /// marker.
     pub async fn set_origin(&mut self, origin: impl Into<HeapTerm>) -> Result<(), SqliteError> {
+        self.ensure_writable()?;
         let origin = origin.into();
         match &origin {
             HeapTerm::Iri(_) | HeapTerm::BNode(_) => {},

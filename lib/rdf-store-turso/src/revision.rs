@@ -82,10 +82,12 @@ impl TursoTransaction {
     ///
     /// # Errors
     ///
-    /// Returns [`TursoError::InvalidLiteralTerm`] if the origin is a
-    /// literal, and [`TursoError::InvalidDefaultGraphTerm`] if it is the
-    /// default-graph marker.
+    /// Returns [`TursoError::ReadOnly`] if the transaction was begun to
+    /// read, [`TursoError::InvalidLiteralTerm`] if the origin is a literal,
+    /// and [`TursoError::InvalidDefaultGraphTerm`] if it is the default-graph
+    /// marker.
     pub async fn set_origin(&mut self, origin: impl Into<HeapTerm>) -> Result<(), TursoError> {
+        self.ensure_writable()?;
         let origin = origin.into();
         match &origin {
             HeapTerm::Iri(_) | HeapTerm::BNode(_) => {},

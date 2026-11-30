@@ -112,11 +112,11 @@ impl SqliteStore {
     }
 
     /// A transaction of this store's, on a transaction of its connection,
-    /// begun to read or to write.
-    fn transaction(&self, tx: libsql::Transaction, read_only: bool) -> SqliteTransaction {
+    /// begun to write or only to read.
+    fn transaction(&self, tx: libsql::Transaction, writable: bool) -> SqliteTransaction {
         SqliteTransaction {
             tx,
-            read_only,
+            writable,
             #[cfg(feature = "revisions")]
             revision: revision::Revision::new(self.clock.clone()),
         }
@@ -157,7 +157,7 @@ impl Store for SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
-        Ok(self.transaction(tx, true))
+        Ok(self.transaction(tx, false))
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
@@ -165,6 +165,6 @@ impl Store for SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
-        Ok(self.transaction(tx, false))
+        Ok(self.transaction(tx, true))
     }
 }

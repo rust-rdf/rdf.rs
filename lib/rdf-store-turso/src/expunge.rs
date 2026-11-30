@@ -87,14 +87,16 @@ impl TursoTransaction {
     ///
     /// # Errors
     ///
-    /// Returns [`TursoError::InvalidLiteralTerm`] if `graph` is a literal,
-    /// and a database error if a root is no column of a table.
+    /// Returns [`TursoError::ReadOnly`] if the transaction was begun to
+    /// read, [`TursoError::InvalidLiteralTerm`] if `graph` is a literal, and
+    /// a database error if a root is no column of a table.
     pub async fn expunge(
         &mut self,
         graph: Option<&HeapTerm>,
         upto: i64,
         roots: &[NodeColumn<'_>],
     ) -> Result<i64, TursoError> {
+        self.ensure_writable()?;
         let graphs = match graph {
             None => Graphs::Every,
             Some(HeapTerm::DefaultGraph) => Graphs::Default,
