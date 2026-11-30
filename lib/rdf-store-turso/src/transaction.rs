@@ -3,9 +3,14 @@
 use super::{NodeId, TursoError};
 use alloc::{
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use async_stream::stream;
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use futures::{Stream, TryStreamExt, stream::select};
 use rdf_model::{Datatype, HeapQuad, HeapQuadPattern, HeapTerm, QuadPattern, StatementPattern};
 use rdf_store::{ReadTransaction, WriteTransaction};
@@ -20,11 +25,73 @@ type Language = String; // TODO
 /// lexical form, and read back as a typed literal of that form; a pattern
 /// that holds a typed value matches it so.
 #[derive(Debug)]
-pub struct TursoTransaction<'conn> {
-    pub(crate) tx: turso::transaction::Transaction<'conn>,
+pub struct TursoTransaction {
+    pub(crate) tx: Tx,
 }
 
-impl<'conn> WriteTransaction for TursoTransaction<'conn> {
+/// A transaction that holds its own handle on the store's connection, as a
+/// libsql transaction does. Turso's own transaction type borrows the
+/// connection, and so could not outlive the call that began it.
+#[derive(Debug)]
+pub(crate) struct Tx {
+    conn: turso::Connection,
+    /// Shared with the store, and set if this transaction is dropped before
+    /// it is finished.
+    dropped: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl Tx {
+    /// Begins a transaction, first rolling back one that was dropped
+    /// unfinished. Only that one is rolled back: a transaction that is still
+    /// held makes this fail instead, and one whose commit went through
+    /// before it was dropped is left as it is.
+    pub(crate) async fn begin(
+        conn: &turso::Connection,
+        dropped: &Arc<AtomicBool>,
+    ) -> Result<Self, turso::Error> {
+        let conn = conn.clone();
+        if dropped.swap(false, Ordering::SeqCst) && !conn.is_autocommit()? {
+            conn.execute("ROLLBACK", ()).await?;
+        }
+        conn.execute("BEGIN DEFERRED", ()).await?;
+        Ok(Self {
+            conn,
+            dropped: dropped.clone(),
+            finished: false,
+        })
+    }
+
+    async fn commit(mut self) -> Result<(), turso::Error> {
+        self.conn.execute("COMMIT", ()).await?;
+        self.finished = true;
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<(), turso::Error> {
+        self.conn.execute("ROLLBACK", ()).await?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Deref for Tx {
+    type Target = turso::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl WriteTransaction for TursoTransaction {
     type Error = TursoError;
     type Term = HeapTerm; // TODO
     type Statement = HeapQuad; // TODO
@@ -149,7 +216,7 @@ impl<'conn> WriteTransaction for TursoTransaction<'conn> {
     }
 }
 
-impl<'conn> ReadTransaction for TursoTransaction<'conn> {
+impl ReadTransaction for TursoTransaction {
     type Error = TursoError;
     type Term = HeapTerm; // TODO
     type Statement = HeapQuad; // TODO
@@ -169,7 +236,7 @@ impl<'conn> ReadTransaction for TursoTransaction<'conn> {
     }
 }
 
-impl<'conn> TursoTransaction<'conn> {
+impl TursoTransaction {
     async fn insert_triple(&mut self, s: NodeId, p: NodeId, o: NodeId) -> Result<bool, TursoError> {
         self.tx
             .execute(

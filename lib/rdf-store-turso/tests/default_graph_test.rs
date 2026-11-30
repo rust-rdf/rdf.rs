@@ -248,3 +248,49 @@ async fn keeps_its_statements_beside_other_data_in_an_open_database() {
     let tx = store.read().await.unwrap();
     assert!(tx.contains(statement.to_quad_pattern()).await.unwrap());
 }
+
+#[tokio::test]
+async fn a_transaction_that_is_dropped_unfinished_leaves_nothing_behind() {
+    let mut store = TursoStore::new().await.unwrap();
+    let quad = |o| HeapQuad::new(HeapTerm::iri("urn:s"), HeapTerm::iri("urn:p"), o, None);
+    let (dropped, kept) = (
+        quad(HeapTerm::string("dropped")),
+        quad(HeapTerm::string("kept")),
+    );
+
+    // Dropped with a change made, as when the caller stops waiting for it.
+    let mut tx = store.write().await.unwrap();
+    tx.insert(dropped.clone()).await.unwrap();
+    drop(tx);
+    // Dropped after reading, as a read transaction usually is.
+    let tx = store.read().await.unwrap();
+    assert!(!tx.contains(dropped.to_quad_pattern()).await.unwrap());
+    drop(tx);
+
+    // Neither keeps a later transaction from beginning, nor leaves a trace.
+    let mut tx = store.write().await.unwrap();
+    assert!(!tx.contains(dropped.to_quad_pattern()).await.unwrap());
+    tx.insert(kept.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+    let tx = store.read().await.unwrap();
+    let found = tx
+        .r#match(HeapQuadPattern::default())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(found, vec![kept]);
+}
+
+#[tokio::test]
+async fn one_transaction_is_held_at_a_time() {
+    let mut store = TursoStore::new().await.unwrap();
+    let first = store.write().await.unwrap();
+    // The store has one connection, so a second one cannot begin...
+    assert!(store.write().await.is_err());
+    assert!(store.read().await.is_err());
+    // ...until the first is finished, or dropped.
+    first.rollback().await.unwrap();
+    let second = store.read().await.unwrap();
+    drop(second);
+    assert!(store.write().await.is_ok());
+}

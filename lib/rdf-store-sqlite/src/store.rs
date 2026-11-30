@@ -73,10 +73,11 @@ impl SqliteStore {
 
 /// # Cancel safety
 ///
-/// - `read` / `write` (begin): these start a `libsql::Transaction` and
-///   return a `SqliteTransaction`. The begin future awaits the underlying driver
-///   and should clean up if dropped, but the concrete `libsql` behavior governs
-///   whether partially-started transactions can leak resources.
+/// - `read` / `write` (begin): these begin a transaction on the store's
+///   connection and return a `SqliteTransaction` that holds it. The store has
+///   one connection, so one transaction at a time: beginning another while
+///   one is unfinished fails. A transaction that is dropped unfinished, as a
+///   read transaction usually is, is rolled back as it is dropped.
 /// - Mutating methods (`insert`, `remove`, etc.): use the transaction handle
 ///   and execute SQL statements via the `libsql` transaction API. Cancelling a
 ///   single statement's future will not automatically roll back the whole

@@ -1,9 +1,10 @@
 // This is free and unencumbered software released into the public domain.
 
-use super::{SCHEMA_SQL, SCHEMA_VERSION, SchemaVersion, TursoError, TursoTransaction};
-use alloc::{boxed::Box, string::ToString};
+use super::{SCHEMA_SQL, SCHEMA_VERSION, SchemaVersion, TursoError, TursoTransaction, Tx};
+use alloc::{string::ToString, sync::Arc};
+use core::sync::atomic::AtomicBool;
 use rdf_store::Store;
-use turso::{Builder, Connection, Database, transaction::TransactionBehavior};
+use turso::{Builder, Connection, Database};
 
 /// A Turso-backed store, currently limited to the default graph.
 /// Named-graph insertion returns [`TursoError::UnsupportedNamedGraph`] rather
@@ -15,6 +16,9 @@ pub struct TursoStore {
     pub version: u32,
     pub(crate) db: Database,
     pub(crate) conn: Connection,
+    /// Whether a transaction was dropped before it was finished, and is to
+    /// be rolled back before the next one begins.
+    pub(crate) dropped: Arc<AtomicBool>,
 }
 
 impl TursoStore {
@@ -65,16 +69,22 @@ impl TursoStore {
                 }
             },
         };
-        Ok(Self { version, db, conn })
+        Ok(Self {
+            version,
+            db,
+            conn,
+            dropped: Arc::new(AtomicBool::new(false)),
+        })
     }
 }
 
 /// # Cancel safety
 ///
-/// - `read` / `write` (begin): these start a `turso::transaction::Transaction` and
-///   return a `TursoTransaction`. The begin future awaits the underlying driver
-///   and should clean up if dropped, but the concrete `turso` behavior governs
-///   whether partially-started transactions can leak resources.
+/// - `read` / `write` (begin): these begin a transaction on the store's
+///   connection and return a `TursoTransaction` that holds it. The store has
+///   one connection, so one transaction at a time: beginning another while
+///   one is unfinished fails. A transaction that is dropped unfinished, as a
+///   read transaction usually is, is rolled back when the next one begins.
 /// - Mutating methods (`insert`, `remove`, etc.): use the transaction handle
 ///   and execute SQL statements via the `turso` transaction API. Cancelling a
 ///   single statement's future will not automatically roll back the whole
@@ -87,22 +97,16 @@ impl TursoStore {
 ///   completion if they require determinism.
 impl Store for TursoStore {
     type Error = TursoError;
-    type Read = TursoTransaction<'static>;
-    type Write = TursoTransaction<'static>;
+    type Read = TursoTransaction;
+    type Write = TursoTransaction;
 
     async fn read(&mut self) -> Result<Self::Read, Self::Error> {
-        let conn: &'static Connection = Box::leak(Box::new(self.conn.clone())); // obtain 'static lifetime
-        let tx =
-            turso::transaction::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
-                .await?;
+        let tx = Tx::begin(&self.conn, &self.dropped).await?;
         Ok(TursoTransaction { tx })
     }
 
     async fn write(&mut self) -> Result<Self::Write, Self::Error> {
-        let conn: &'static Connection = Box::leak(Box::new(self.conn.clone())); // obtain 'static lifetime
-        let tx =
-            turso::transaction::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
-                .await?;
+        let tx = Tx::begin(&self.conn, &self.dropped).await?;
         Ok(TursoTransaction { tx })
     }
 }
