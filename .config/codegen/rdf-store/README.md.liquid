@@ -147,6 +147,13 @@ let mut store = PostgresStore::open("postgres://localhost").await?;
 ```rust,compile_fail
 let mut store = SqliteStore::new().await?;  // in-memory store
 ```
+{%- elsif package.name == "rdf-store-turso" %}
+
+### Creating a Store
+
+```rust,compile_fail
+let mut store = TursoStore::new().await?;  // in-memory store
+```
 {%- elsif package.name == "rdf-store-valkey" %}
 
 ### Connecting to the Store

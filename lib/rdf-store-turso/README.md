@@ -67,6 +67,12 @@ rdf-store-turso = { version = "0.5", default-features = false, features = ["trac
 use rdf_store_turso::{TursoStore, TursoTransaction};
 ```
 
+### Creating a Store
+
+```rust,compile_fail
+let mut store = TursoStore::new().await?;  // in-memory store
+```
+
 ### Mutating the Store
 
 ```rust,compile_fail

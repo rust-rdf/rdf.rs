@@ -6081,7 +6081,6 @@ version = "0.5.0"
 dependencies = [
  "aquamarine",
  "async-stream",
- "derive_more",
  "futures",
  "rdf-model",
  "rdf-store",
