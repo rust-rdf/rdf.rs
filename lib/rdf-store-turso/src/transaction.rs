@@ -368,6 +368,47 @@ impl TursoTransaction {
         self.intern_node(node).await
     }
 
+    /// What a pattern's bound terms say of the rows that can match it, or
+    /// `None` if none can: a bound node that the store has not interned is
+    /// in no statement, nor is a literal as a subject, predicate, or graph.
+    async fn bound(
+        &self,
+        pattern: &impl StatementPattern<Term = HeapTerm>,
+    ) -> Result<Option<Bound>, TursoError> {
+        let mut nodes = [None, None];
+        for (slot, term) in nodes
+            .iter_mut()
+            .zip([pattern.subject(), pattern.predicate()])
+        {
+            if let Some(term) = term {
+                match self.find_node(term).await? {
+                    Some(node) => *slot = Some(node),
+                    None => return Ok(None),
+                }
+            }
+        }
+        let o = match pattern.object() {
+            None => None,
+            Some(term @ (HeapTerm::Iri(_) | HeapTerm::BNode(_))) => {
+                match self.find_node(term).await? {
+                    Some(node) => Some(Object::Node(node)),
+                    None => return Ok(None),
+                }
+            },
+            Some(_) => Some(Object::Literal),
+        };
+        let g = match pattern.context() {
+            _ if pattern.is_default_graph() => Some(None),
+            None => None,
+            Some(term) => match self.find_node(term).await? {
+                Some(node) => Some(Some(node)),
+                None => return Ok(None),
+            },
+        };
+        let [s, p] = nodes;
+        Ok(Some(Bound { s, p, o, g }))
+    }
+
     /// The id of a node, if the store has interned it.
     pub(crate) async fn find_node(&self, term: &HeapTerm) -> Result<Option<NodeId>, TursoError> {
         match term {
@@ -444,23 +485,32 @@ impl TursoTransaction {
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
-            let sql = format!(r#"
+            let Some(bound) = self.bound(&pattern).await? else {
+                return;
+            };
+            let triples = bound.conditions(false, true).map(|(clause, values)| {
+                (format!(r#"
                 {SELECT} ns.kind, ns.val, np.val, no.kind, no.val, NULL, NULL
                   FROM rdf_triple t
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
                   JOIN rdf_node no ON t.o = no.id
-                  {HOLDING}
-                UNION ALL
+                  {clause}"#), values)
+            });
+            let quads = bound.conditions(true, true).map(|(clause, values)| {
+                (format!(r#"
                 {SELECT} ns.kind, ns.val, np.val, no.kind, no.val, ng.kind, ng.val
                   FROM rdf_quad t
                   JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
                   JOIN rdf_node no ON t.o = no.id
-                  {HOLDING}
-            "#);
-            let mut rows = self.tx.query(&sql, ()).await?; // TODO: use the pattern
+                  {clause}"#), values)
+            });
+            let Some((sql, values)) = union([triples, quads]) else {
+                return;
+            };
+            let mut rows = self.tx.query(&sql, values).await?;
 
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
@@ -481,15 +531,21 @@ impl TursoTransaction {
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
-            let sql = format!(r#"
+            let Some(bound) = self.bound(&pattern).await? else {
+                return;
+            };
+            let triples = bound.conditions(false, false).map(|(clause, values)| {
+                (format!(r#"
                 {SELECT} ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
                        NULL, NULL
                   FROM rdf_triple_str t
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
-                  {HOLDING}
-                UNION ALL
+                  {clause}"#), values)
+            });
+            let quads = bound.conditions(true, false).map(|(clause, values)| {
+                (format!(r#"
                 {SELECT} ns.kind, ns.val, np.val, nd.val, nullif(t.o_lang, ''), t.o_dir, t.o_val,
                        ng.kind, ng.val
                   FROM rdf_quad_str t
@@ -497,9 +553,12 @@ impl TursoTransaction {
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
-                  {HOLDING}
-            "#);
-            let mut rows = self.tx.query(&sql, ()).await?; // TODO: use the pattern
+                  {clause}"#), values)
+            });
+            let Some((sql, values)) = union([triples, quads]) else {
+                return;
+            };
+            let mut rows = self.tx.query(&sql, values).await?;
 
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
@@ -524,23 +583,32 @@ impl TursoTransaction {
         pattern: impl StatementPattern<Term = HeapTerm>,
     ) -> impl Stream<Item = Result<HeapQuad, TursoError>> {
         stream! {
-            let sql = format!(r#"
+            let Some(bound) = self.bound(&pattern).await? else {
+                return;
+            };
+            let triples = bound.conditions(false, false).map(|(clause, values)| {
+                (format!(r#"
                 {SELECT} ns.kind, ns.val, np.val, nd.val, t.o_val, NULL, NULL
                   FROM rdf_triple_num t
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
-                  {HOLDING}
-                UNION ALL
+                  {clause}"#), values)
+            });
+            let quads = bound.conditions(true, false).map(|(clause, values)| {
+                (format!(r#"
                 {SELECT} ns.kind, ns.val, np.val, nd.val, t.o_val, ng.kind, ng.val
                   FROM rdf_quad_num t
                   JOIN rdf_node ng ON t.g = ng.id
                   JOIN rdf_node nd ON t.o_dt = nd.id
                   JOIN rdf_node ns ON t.s = ns.id
                   JOIN rdf_node np ON t.p = np.id
-                  {HOLDING}
-            "#);
-            let mut rows = self.tx.query(&sql, ()).await?; // TODO: use the pattern
+                  {clause}"#), values)
+            });
+            let Some((sql, values)) = union([triples, quads]) else {
+                return;
+            };
+            let mut rows = self.tx.query(&sql, values).await?;
 
             while let Some(row) = rows.next().await? {
                 let s = node(row.get::<i64>(0)?, row.get::<String>(1)?)?;
@@ -565,7 +633,7 @@ impl TursoTransaction {
 #[cfg(not(feature = "revisions"))]
 const SELECT: &str = "SELECT";
 #[cfg(not(feature = "revisions"))]
-const HOLDING: &str = "";
+const HOLDING: Option<&str> = None;
 
 /// How a read selects from a statement table, `t`, in a store that keeps
 /// revisions: only open rows, whose statements hold, and each statement
@@ -573,7 +641,79 @@ const HOLDING: &str = "";
 #[cfg(feature = "revisions")]
 const SELECT: &str = "SELECT DISTINCT";
 #[cfg(feature = "revisions")]
-const HOLDING: &str = "WHERE t.r_to IS NULL";
+const HOLDING: Option<&str> = Some("t.r_to IS NULL");
+
+/// What a pattern's bound terms say of the rows that can match it, by the
+/// ids of their nodes. A literal object is left to be matched in Rust.
+struct Bound {
+    s: Option<NodeId>,
+    p: Option<NodeId>,
+    o: Option<Object>,
+    /// `None` for any graph, `Some(None)` for the default graph, and
+    /// `Some(Some(g))` for the named graph `g`.
+    g: Option<Option<NodeId>>,
+}
+
+/// A pattern's bound object: a node, by its id, or a literal.
+enum Object {
+    Node(NodeId),
+    Literal,
+}
+
+impl Bound {
+    /// The `WHERE` clause on a statement table's rows, `t`, that a match
+    /// must meet, with its values: `None` if the table can hold no match.
+    /// `named` says whether the table holds named graphs, and `nodes`
+    /// whether its objects are nodes.
+    fn conditions(&self, named: bool, nodes: bool) -> Option<(String, Vec<turso::Value>)> {
+        let mut conditions: Vec<&str> = HOLDING.into_iter().collect();
+        let mut values = Vec::new();
+        match self.g {
+            None => {},
+            Some(None) if named => return None,
+            Some(Some(_)) if !named => return None,
+            Some(None) => {},
+            Some(Some(g)) => {
+                conditions.push("t.g = ?");
+                values.push(id(g));
+            },
+        }
+        for (column, node) in [("t.s = ?", self.s), ("t.p = ?", self.p)] {
+            if let Some(node) = node {
+                conditions.push(column);
+                values.push(id(node));
+            }
+        }
+        match self.o {
+            None => {},
+            Some(Object::Node(_)) if !nodes => return None,
+            Some(Object::Literal) if nodes => return None,
+            Some(Object::Node(o)) => {
+                conditions.push("t.o = ?");
+                values.push(id(o));
+            },
+            Some(Object::Literal) => {},
+        }
+        let clause = match conditions.is_empty() {
+            true => String::new(),
+            false => format!("WHERE {}", conditions.join(" AND ")),
+        };
+        Some((clause, values))
+    }
+}
+
+/// Joins the parts of a query, each a `SELECT` with its values, whose
+/// tables can hold a match: `None` if none can.
+fn union(
+    parts: impl IntoIterator<Item = Option<(String, Vec<turso::Value>)>>,
+) -> Option<(String, Vec<turso::Value>)> {
+    let (selects, values): (Vec<String>, Vec<Vec<turso::Value>>) =
+        parts.into_iter().flatten().unzip();
+    match selects.is_empty() {
+        true => None,
+        false => Some((selects.join("\nUNION ALL"), values.concat())),
+    }
+}
 
 /// The tables that hold statements: those of the default graph, and those
 /// of named graphs.
